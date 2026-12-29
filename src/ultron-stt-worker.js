@@ -17,9 +17,13 @@ function ensureRecognizer() {
                 language: 'pt', task: 'transcribe', tailPaddings: -1
             },
             tokens: `${dir}/${model}-tokens.txt`,
-            numThreads: workerData.numThreads || 2,
+            numThreads: workerData.numThreads || 1,
             provider: 'cpu', debug: 0
-        }
+        },
+        // Greedy explícito (sem beam/timestamps): o mais barato em
+        // CPU/RAM; sherpa Whisper não suporta prompt/hotwords, nomes
+        // são corrigidos depois em cleanTranscript (ultron-listen).
+        decodingMethod: 'greedy_search'
     });
     return recognizer;
 }

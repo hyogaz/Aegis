@@ -86,12 +86,81 @@ function decodeOpusPackets(packets, deps = {}) {
     return { pcm: Buffer.concat(chunks), durationMs: totalMs };
 }
 
+// Alucinações clássicas do Whisper em silêncio/ruído/música e
+// falas sem conteúdo: nunca viram pergunta pra IA.
+const HALLUCINATION_PHRASES = [
+    /\bmerci\b/gi,
+    /\bobrigad[oa] por assistir\b/gi,
+    /\bthanks? (you )?for watching\b/gi,
+    /\blegendas? (por|de|by)\b.*$/gi,
+    /\bsubtitles? by\b.*$/gi,
+    /\btranscri[çc][ãa]o (feita )?por\b.*$/gi,
+    /\bamara\.org\b/gi,
+    /\b(som|m[úu]sica|risos|aplausos|sil[êe]ncio) de fundo\b/gi
+];
+const FILLER_ONLY = /^(uh+|hum+|ah+|eh+|oh+|hmm+|a+|e+|o+|é|tá|ta|né|ne|sim|não|nao)[\s.!?,]*$/i;
+
+// Sherpa Whisper não aceita prompt/hotwords: nomes da casa são
+// corrigidos depois. Variantes observadas ao vivo/no lab + distância
+// de edição 1 pra tokens longos. Só nomes conhecidos, nada genérico.
+const NAME_VARIANTS = new Map(Object.entries({
+    utou: 'Ultron', oton: 'Ultron', ultran: 'Ultron', utron: 'Ultron',
+    outron: 'Ultron', ultron: 'Ultron',
+    ioga: 'Hyoga', yoga: 'Hyoga', hioga: 'Hyoga', rioga: 'Hyoga', hyoga: 'Hyoga',
+    mimos: 'mimas', memos: 'mimas', mima: 'mimas', mimas: 'mimas',
+    catedal: 'Catedral', catedrale: 'Cattedrale', catedrau: 'Catedral',
+    terrari: 'Terraria', teraria: 'Terraria', terraria: 'Terraria'
+}));
+const NAME_CANONICAL = ['ultron', 'hyoga', 'mimas', 'terraria', 'catedral'];
+
+function editDistance1(a, b) {
+    if (Math.abs(a.length - b.length) > 1) return false;
+    let i = 0, j = 0, edits = 0;
+    while (i < a.length && j < b.length) {
+        if (a[i] === b[j]) { i++; j++; continue; }
+        if (++edits > 1) return false;
+        if (a.length > b.length) i++;
+        else if (b.length > a.length) j++;
+        else { i++; j++; }
+    }
+    return edits + (a.length - i) + (b.length - j) <= 1;
+}
+
+function correctNames(text) {
+    let out = text
+        .replace(/\bo t[ôo]n\b/gi, 'Ultron')
+        .replace(/\bsai daquela hora\b/gi, 'sai da call agora')
+        .replace(/\b(na|da|pra|para) calco\b/gi, '$1 call')
+        .replace(/\b(na|da) cala\b/gi, '$1 call');
+    out = out.replace(/[\p{L}]+/gu, (word) => {
+        const lower = word.toLowerCase()
+            .normalize('NFD').replace(/[̀-ͯ]/g, '');
+        if (NAME_VARIANTS.has(lower)) return NAME_VARIANTS.get(lower);
+        if (lower.length >= 5) {
+            const hit = NAME_CANONICAL.find(n => editDistance1(lower, n));
+            if (hit) return hit === 'mimas' ? 'mimas'
+                : hit[0].toUpperCase() + hit.slice(1);
+        }
+        return word;
+    });
+    return out;
+}
+
 function cleanTranscript(raw) {
     if (!raw) return '';
-    return String(raw)
+    let text = String(raw)
         .replace(/<\|speaker:\d+\|>/g, ' ')
-        .replace(/\[[^\]]{1,30}\]/g, ' ') // cues [laughter] etc.
-        .replace(/\s+/g, ' ').trim();
+        .replace(/\[[^\]]{1,30}\]/g, ' ') // cues [música] [laughter] etc.
+        .replace(/\([^)]{1,30}\)/g, ' ')
+        .replace(/[♪♫🎵🎶]+/g, ' ');
+    for (const phrase of HALLUCINATION_PHRASES) text = text.replace(phrase, ' ');
+    text = text.replace(/\s+/g, ' ').trim()
+        .replace(/^[\s.!?,;:…-]+|[\s,;:…-]+$/g, '').trim();
+    if (!text || FILLER_ONLY.test(text)) return '';
+    // Loop de repetição do Whisper ("e aí e aí e aí..."): sem conteúdo.
+    const words = text.toLowerCase().split(/\s+/);
+    if (words.length >= 4 && new Set(words).size <= 2) return '';
+    return correctNames(text);
 }
 
 // Corpo de erro truncado pro log, sem vazar chave.
@@ -195,9 +264,13 @@ async function transcribe(wav, deps = {}) {
     const timed = async (provider, fn) => {
         const t0 = Date.now();
         try {
-            const text = await fn();
+            const raw = await fn();
             const durationMs = Date.now() - t0;
+            const text = cleanTranscript(raw);
             log(deps, `transcrição ${provider} em ${durationMs}ms`);
+            // Alucinação/sem conteúdo: não é falha do provedor, não
+            // vale gastar nuvem nem chamar a IA com isso.
+            if (raw && !text) return { text: '', provider, durationMs, filtered: true };
             return { text, provider, durationMs };
         } catch (err) {
             log(deps, `transcrição ${provider} falhou em ${Date.now() - t0}ms: ${err.message}`);
@@ -209,7 +282,7 @@ async function transcribe(wav, deps = {}) {
             const local = deps.localTranscribe ||
                 ((w, d) => require('./ultron-stt-local').transcribeLocal(w, d));
             const text = await timed('local', () => local(wav, deps));
-            if (text.text) return text;
+            if (text.text || text.filtered) return text;
             errors.push('STT local vazio');
         } catch (err) { errors.push(err.message); }
     }
@@ -340,6 +413,10 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
         return { ok: false, ignored: 'erro-stt', errors: [err.message] };
     }
     if (!stt.text || stt.text.length < 2) {
+        if (stt.filtered) {
+            log(deps, `fala de ${name} era alucinação/sem conteúdo — ignorada sem chamar a IA`);
+            return { ok: false, ignored: 'alucinacao' };
+        }
         logErr(deps, `sem transcrição da fala de ${name}`,
             (stt.errors || []).join('; ') || '(vazia)');
         return { ok: false, ignored: 'sem-transcricao', errors: stt.errors || [] };

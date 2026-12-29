@@ -85,7 +85,9 @@ function getWorker(model, dir, deps) {
     if (worker) return worker;
     const { Worker } = deps.Worker ? { Worker: deps.Worker } : require('worker_threads');
     worker = new Worker(path.join(__dirname, 'ultron-stt-worker.js'), {
-        workerData: { model, dir, numThreads: Number((deps.env || process.env).ULTRON_STT_THREADS) || 2 }
+        // Host tem 1 CPU: 2 threads só disputam o mesmo núcleo
+        // (sherpa até capa sozinho com warning). Padrão 1.
+        workerData: { model, dir, numThreads: Number((deps.env || process.env).ULTRON_STT_THREADS) || 1 }
     });
     worker.on('message', (msg) => {
         const entry = pending.get(msg.id);
