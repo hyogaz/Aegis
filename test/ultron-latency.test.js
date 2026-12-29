@@ -44,7 +44,7 @@ test('latência IA voz: modelo rápido primeiro, max_tokens menor, chat intacto'
     await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:g',
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env, fetch: fetchFn, skipRate: true });
-    assert.equal(bodies[0].model, 'nvidia/nemotron-3.5-bolt-e4b');
+    assert.equal(bodies[0].model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
     assert.equal(bodies[0].max_tokens, 120);
     assert.deepEqual(bodies.slice(0,3).map(b=>b.model), u.VOICE_MODEL_CHAIN.slice(0,3)); // corrida: 3 juntos
     assert.equal(bodies[0].temperature, 0.9);
@@ -178,11 +178,16 @@ test('speak: prefetch sintetiza a próxima frase enquanto a atual toca', async (
     v._sessions.delete('g-prefetch');
 });
 
-test('voz: thinking off em todos modelos que suportam, ordem bolt>glm', async () => {
+test('voz: corrida só com os 3 rápidos do probe, thinking off em todos', async () => {
     assert.equal(u.VOICE_TIMEOUT_MS, 10000); // teto total
     assert.equal(u.VOICE_MAX_TOKENS, 120);
-    assert.deepEqual(u.VOICE_MODEL_CHAIN.slice(0, 2),
-        ['nvidia/nemotron-3.5-bolt-e4b', 'z-ai/glm-5.3-flash']);
+    // probe 2026-12-29: lightning ~2,5s, nano-omni ~2,8s, super-vl ~3,1s;
+    // gemma 404 sempre, glm ~131s e bolt instável — fora da voz
+    assert.deepEqual(u.VOICE_MODEL_CHAIN, [
+        'nvidia/nemotron-3.5-lightning-30b-a3b',
+        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+        'nvidia/nemotron-3.5-super-vl-120b-a12b']);
+    assert.ok(!u.MODEL_CHAIN.some(m => m.includes('gemma'))); // chat sem gemma (404)
     const bodies = [];
     const fetchFn = async (url, opts) => {
         bodies.push(JSON.parse(opts.body));
@@ -194,13 +199,8 @@ test('voz: thinking off em todos modelos que suportam, ordem bolt>glm', async ()
     assert.deepEqual(bodies.map(b => b.model), u.VOICE_MODEL_CHAIN);
     for (const b of bodies) {
         assert.equal(b.max_tokens, 120);
-        if (/glm|nemotron/.test(b.model)) {
-            assert.equal(b.chat_template_kwargs.enable_thinking, false, b.model);
-        } else {
-            assert.equal(b.chat_template_kwargs, undefined, b.model); // gemma sem kwarg
-        }
+        assert.deepEqual(b.chat_template_kwargs, { enable_thinking: false }, b.model);
     }
-    assert.equal(bodies[1].chat_template_kwargs.clear_thinking, false); // glm
 });
 
 test('voz: raciocínio vazado nunca é falado (content e reasoning_content)', async () => {
@@ -282,8 +282,9 @@ test('corrida voz: modelo pendurado não trava os outros (sinal aborta)', async 
 
 test('corrida voz: 3 disparam juntos, 1ª frase limpa vence, perdedores abortados sem falar', async () => {
     const started = []; const signals = {}; const logs = [];
-    const delays = { 'nvidia/nemotron-3.5-bolt-e4b': 90,
-        'z-ai/glm-5.3-flash': 60, 'google/gemma-3-12b-it': 10 };
+    const delays = { 'nvidia/nemotron-3.5-lightning-30b-a3b': 90,
+        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': 60,
+        'nvidia/nemotron-3.5-super-vl-120b-a12b': 10 };
     const fetchFn = (url, opts) => new Promise((resolve, reject) => {
         const body = JSON.parse(opts.body);
         started.push(body.model); signals[body.model] = opts.signal;
@@ -307,26 +308,27 @@ test('corrida voz: 3 disparam juntos, 1ª frase limpa vence, perdedores abortado
           onSentence: s => sentences.push(s), log: (...a) => logs.push(a.join(' ')) });
     assert.deepEqual(started, u.VOICE_MODEL_CHAIN.slice(0, 3)); // juntos, sem fila
     assert.equal(r.ok, true);
-    assert.equal(r.model, 'google/gemma-3-12b-it'); // mais rápido vence, não o 1º da fila
-    assert.ok(Date.now() - t0 < 60, 'não esperou bolt/glm');
+    assert.equal(r.model, 'nvidia/nemotron-3.5-super-vl-120b-a12b'); // mais rápido vence, não o 1º da fila
+    assert.ok(Date.now() - t0 < 60, 'não esperou lightning/nano-omni');
     assert.deepEqual(sentences,
-        ['Resposta do google/gemma-3-12b-it.', 'Segunda frase.']); // sem duplicar
-    assert.equal(signals['nvidia/nemotron-3.5-bolt-e4b'].aborted, true);
-    assert.equal(signals['z-ai/glm-5.3-flash'].aborted, true);
-    assert.equal(signals['google/gemma-3-12b-it'].aborted, false);
-    assert.match(logs.join('\n'), /vencedor google\/gemma-3-12b-it em \d+ms/);
+        ['Resposta do nvidia/nemotron-3.5-super-vl-120b-a12b.', 'Segunda frase.']); // sem duplicar
+    assert.equal(signals['nvidia/nemotron-3.5-lightning-30b-a3b'].aborted, true);
+    assert.equal(signals['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'].aborted, true);
+    assert.equal(signals['nvidia/nemotron-3.5-super-vl-120b-a12b'].aborted, false);
+    assert.match(logs.join('\n'),
+        /vencedor nvidia\/nemotron-3\.5-super-vl-120b-a12b em \d+ms/);
     assert.equal(typeof r.raceMs, 'number');
 });
 
 test('corrida voz: frase de raciocínio não vence; limpa de outro modelo vence', async () => {
     const fetchFn = async (url, opts) => {
         const model = JSON.parse(opts.body).model;
-        const content = model.includes('bolt')
+        const content = model.includes('lightning')
             ? 'Identify Key Elements of the request. '
             : 'Fala, Hyoga. ';
         return { ok: true, status: 200, body: (async function* () {
             yield `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
-            await sleep(model.includes('bolt') ? 0 : 20);
+            await sleep(model.includes('lightning') ? 0 : 20);
             yield `data: ${JSON.stringify({ choices: [{ delta: { content: 'Tô aqui.' } }] })}\n\n`;
             yield 'data: [DONE]\n\n';
         })() };
@@ -337,23 +339,22 @@ test('corrida voz: frase de raciocínio não vence; limpa de outro modelo vence'
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true,
           onSentence: s => sentences.push(s), log: () => {} });
     assert.equal(r.ok, true);
-    assert.notEqual(r.model, 'nvidia/nemotron-3.5-bolt-e4b');
+    assert.notEqual(r.model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
     assert.deepEqual(sentences, ['Fala, Hyoga.', 'Tô aqui.']);
 });
 
-test('corrida voz: os 3 caem, reserva lightning entra; teto total aborta todos', async () => {
+test('corrida voz: os 3 caem sem reserva; teto total aborta todos', async () => {
     const models = [];
     const fetchFn = async (url, opts) => {
-        const model = JSON.parse(opts.body).model; models.push(model);
-        if (!model.includes('lightning')) return { ok: false, status: 503, json: async () => ({}) };
-        return { ok: true, status: 200, json: async () => ({
-            choices: [{ message: { content: 'Reserva chegou.' } }] }) };
+        models.push(JSON.parse(opts.body).model);
+        return { ok: false, status: 503, json: async () => ({}) };
     };
     const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:race3',
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true, log: () => {} });
-    assert.equal(r.reply, 'Reserva chegou.');
-    assert.deepEqual(models, u.VOICE_MODEL_CHAIN);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /503/);
+    assert.deepEqual(models, u.VOICE_MODEL_CHAIN); // só os 3, sem 4º de reserva
 
     const signals = [];
     const hang = (url, opts) => new Promise((resolve, reject) => {
