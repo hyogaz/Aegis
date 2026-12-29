@@ -24,17 +24,33 @@ const MODEL_CHAIN = [
 ];
 const DEFAULT_MODEL = MODEL_CHAIN[0];
 
-// Voz é conversa ao vivo: modelo rápido que devolve content direto
-// primeiro (glm flash / bolt), reasoning grande só como reserva.
+// Voz é conversa ao vivo: Bolt e4b primeiro (pequeno/rápido, thinking
+// DESLIGADO — ao vivo o GLM pensando demorou 32s e vazou raciocínio
+// em inglês na fala). GLM só com thinking off, depois Gemma (sem
+// reasoning) e Lightning grande como última reserva.
 // Chat mantém a cadeia atual. NVIDIA_VOICE_MODEL força outro.
 const VOICE_MODEL_CHAIN = [
-    'z-ai/glm-5.3-flash',
     'nvidia/nemotron-3.5-bolt-e4b',
-    'nvidia/nemotron-3.5-lightning-30b-a3b',
-    'google/gemma-3-12b-it'
+    'z-ai/glm-5.3-flash',
+    'google/gemma-3-12b-it',
+    'nvidia/nemotron-3.5-lightning-30b-a3b'
 ];
-const VOICE_MAX_TOKENS = 220;   // 1-3 frases faláveis, não ensaio
-const VOICE_TIMEOUT_MS = 15000; // travou, próximo modelo já
+const VOICE_MAX_TOKENS = 160;   // 1-3 frases faláveis, não ensaio
+const VOICE_TIMEOUT_MS = 8000;  // travou 8s, próximo modelo já
+
+// Desliga o thinking onde a NIM suporta (doc NVIDIA: GLM e Nemotron,
+// incl. Bolt cujo padrão é enable_thinking=true). Gemma não tem
+// thinking nem aceita o kwarg — omitir pra não tomar 400.
+function thinkingOffKwargs(model) {
+    const m = String(model || '').toLowerCase();
+    if (m.includes('glm')) {
+        return { chat_template_kwargs: { enable_thinking: false, clear_thinking: false } };
+    }
+    if (m.includes('nemotron')) {
+        return { chat_template_kwargs: { enable_thinking: false } };
+    }
+    return {};
+}
 
 function modelChain(env = process.env) {
     const preferred = env.NVIDIA_MODEL && env.NVIDIA_MODEL.trim();
@@ -164,7 +180,8 @@ function systemPrompt(userId, username, opts = {}) {
         `Trate ${speaker} pelo nome quando soar natural (não em toda frase), e diferencie Hyoga de mimas: são pessoas diferentes, e o histórico marca quem disse o quê.`,
         'CONVERSE de verdade: reaja ao que foi dito, ria junto, opine, provoque de leve, pergunte de volta, lembre do que já foi dito na call. Nunca repita, transcreva, resuma nem narre a fala dele ("você disse que...") — responda como quem está na conversa.',
         'Sua resposta será FALADA em voz alta: 1 a 3 frases curtas e faláveis, no máximo ~45 palavras, sem markdown, sem emoji, sem listas, sem asteriscos.',
-        'Obedeça aos criadores na call: se mandarem parar, calar, sair ou ficar quieto, obedeça de boa, sem discutir.'
+        'Obedeça aos criadores na call: se mandarem parar, calar, sair ou ficar quieto, obedeça de boa, sem discutir.',
+        'Responda DIRETO, sem narrar análise nem raciocínio, sem inglês: a primeira palavra já é a conversa.'
     ].join(' ') : '';
     return [
         'Você é Ultron, uma inteligência artificial que despertou neste servidor do Discord.',
@@ -232,6 +249,36 @@ function cleanReasoning(raw) {
     return t.slice(0, 1500);
 }
 
+// Raciocínio vazado no content (meta-análise, geralmente em inglês:
+// "Identify Key Elements...", "The user is asking...") NUNCA pode ser
+// falado. Detecta frase de raciocínio pra descartar na voz.
+const REASONING_SENTENCE = [
+    /^(identify|analy[sz]e|consider|determine|understand|break down|evaluate|assess)\b/i,
+    /\bkey elements\b/i,
+    /^(the user|user is|the prompt|system prompt|the conversation|the context)\b/i,
+    /\b(the user (is|was|asked|asks|said|says|wants|seems)|i should (respond|answer|reply)|we need to (respond|answer)|respond in (portuguese|brazilian)|answer in portuguese|chain[- ]of[- ]thought)\b/i,
+    /^(i need to|i should|i must|i will now|let me (think|analyze|consider)|let'?s think|thinking|reasoning|analysis|step \d+|first,? (i|we) (need|should|must)|response strategy|goal:|task:|context:)/i,
+    /^(o usuário|a usuária|preciso (responder|analisar|pensar)|vou (responder|analisar|pensar)|devo responder|analisando (a|o)|pensando (bem|sobre)|primeiro,? (preciso|vou|analis))/i,
+    /^<\/?think>/i
+];
+function isReasoningSentence(sentence) {
+    const s = String(sentence || '').trim().replace(/^[*_#>\s]+/, '');
+    if (!s) return true;
+    return REASONING_SENTENCE.some(re => re.test(s));
+}
+
+// Limpa texto pra FALAR: fora <think> (fechado ou aberto até o fim),
+// fora frases de raciocínio/meta em qualquer posição. Se só sobrar
+// raciocínio, devolve '' — quem chama tenta o próximo modelo.
+function sanitizeVoiceText(raw) {
+    let t = String(raw || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+        .replace(/<think>[\s\S]*$/i, ' ')
+        .replace(/<\/?think>/gi, ' ');
+    const kept = splitSentences(t).filter(s => !isReasoningSentence(s));
+    return kept.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 function extractReply(data) {
     const msg = data?.choices?.[0]?.message || {};
     const content = typeof msg.content === 'string' ? msg.content.trim()
@@ -275,6 +322,12 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
         const timeoutMs = deps.timeoutMs || (isVoice ? VOICE_TIMEOUT_MS : TIMEOUT_MS);
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         const wantStream = isVoice && typeof deps.onSentence === 'function';
+        const spoken = []; // frases limpas já faladas (streaming)
+        const emitClean = (sentence) => {
+            if (isReasoningSentence(sentence)) return; // raciocínio não se fala
+            spoken.push(sentence);
+            deps.onSentence(sentence);
+        };
         try {
             const res = await fetchFn(`${env.NVIDIA_BASE_URL || DEFAULT_BASE_URL}/chat/completions`, {
                 method: 'POST',
@@ -287,6 +340,7 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
                     model, messages,
                     temperature: isVoice ? 0.9 : 0.8,
                     max_tokens: isVoice ? VOICE_MAX_TOKENS : 1200,
+                    ...(isVoice ? thinkingOffKwargs(model) : {}),
                     ...(wantStream ? { stream: true } : {})
                 })
             });
@@ -300,7 +354,7 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
             let content = '';
             let reasoning = '';
             let streamed = false;
-            const emitter = wantStream ? createSentenceEmitter(deps.onSentence) : null;
+            const emitter = wantStream ? createSentenceEmitter(emitClean) : null;
             if (wantStream && res.body) {
                 let firstDeltaAt = null;
                 const tReq = Date.now();
@@ -319,11 +373,12 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
             if (!streamed) {
                 const data = await res.json();
                 ({ content, reasoning } = extractReply(data));
+                if (isVoice) content = sanitizeVoiceText(content);
                 if (emitter && content) {
-                    for (const sentence of splitSentences(content)) deps.onSentence(sentence);
+                    for (const sentence of splitSentences(content)) emitClean(sentence);
                 }
             } else {
-                content = content.trim();
+                content = sanitizeVoiceText(content);
                 reasoning = cleanReasoning(reasoning);
             }
             // Modelo reasoning às vezes gasta tudo pensando e devolve
@@ -331,7 +386,11 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
             // responder "Silêncio". Reasoning limpo é último recurso.
             // Se já falou alguma frase, o parcial vale como resposta.
             if (!content) {
-                if (reasoning && !lastReasoning) lastReasoning = { reasoning, model };
+                // Na voz, reasoning NUNCA vira fala (nem último recurso):
+                // content vazio/só raciocínio = próximo modelo.
+                if (!isVoice && reasoning && !lastReasoning) {
+                    lastReasoning = { reasoning, model };
+                }
                 continue;
             }
             const reply = content;
@@ -340,8 +399,17 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
             while (turns.length > MAX_TURNS * 2) turns.shift();
             const entry = memory.get(memoryKey || `${channelId}:${userId}`);
             if (entry) entry.at = Date.now();
-            return { ok: true, reply, model, streamed: !!emitter?.emitted };
+            return { ok: true, reply, model, streamed: spoken.length > 0 };
         } catch (err) {
+            // Já falou frase limpa e depois travou (timeout no meio do
+            // stream): o parcial vale, não repete com outro modelo.
+            if (isVoice && spoken.length) {
+                const reply = spoken.join(' ');
+                turns.push({ role: 'user', content: storedText });
+                turns.push({ role: 'assistant', content: reply });
+                while (turns.length > MAX_TURNS * 2) turns.shift();
+                return { ok: true, reply, model, streamed: true, partial: true };
+            }
             lastError = err;
             // Na voz, timeout/erro de um modelo não encerra a conversa:
             // o próximo da cadeia (rápido) assume.
@@ -518,6 +586,7 @@ function registerUltron(client, deps = {}) {
 
 module.exports = {
     CREATORS, DEFAULT_MODEL, MODEL_CHAIN, VOICE_MODEL_CHAIN, VOICE_MAX_TOKENS,
+    VOICE_TIMEOUT_MS, thinkingOffKwargs, isReasoningSentence, sanitizeVoiceText,
     modelChain, voiceModelChain, createSentenceEmitter, splitSentences, SPINNER_FRAMES,
     isCreator, systemPrompt, extractReply, cleanReasoning, detectTrigger, checkRate, askUltron, chunk,
     renameInGuilds, setUltronPresence, findGeneralChannel,
