@@ -14,13 +14,13 @@ function createEmbed(client, title) {
     return new EmbedBuilder()
         .setColor(COLOR)
         .setAuthor({
-            name: 'Gael',
+            name: 'Ultron',
             iconURL: client.user.displayAvatarURL()
         })
         .setTitle(title)
         .setTimestamp()
         .setFooter({
-            text: 'Gael • Central de relatórios'
+            text: 'Ultron • Central de relatórios'
         });
 }
 
@@ -38,7 +38,7 @@ async function testReports(client) {
                 'Sistema iniciado'
             )
                 .setDescription(
-                    'O Gael foi iniciado com sucesso.'
+                    'O Ultron foi iniciado com sucesso.'
                 )
                 .addFields(
                     {
