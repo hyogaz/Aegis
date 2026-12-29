@@ -44,13 +44,15 @@ test('latência IA voz: modelo rápido primeiro, max_tokens menor, chat intacto'
     await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:g',
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env, fetch: fetchFn, skipRate: true });
-    assert.equal(bodies[0].model, 'z-ai/glm-5.3-flash');
-    assert.equal(bodies[0].max_tokens, 220);
+    assert.equal(bodies[0].model, 'nvidia/nemotron-3.5-bolt-e4b');
+    assert.equal(bodies[0].max_tokens, 160);
     assert.equal(bodies[0].temperature, 0.9);
+    assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
     await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'chat1', text: 'oi' },
         { env, fetch: fetchFn, skipRate: true });
     assert.equal(bodies[1].model, u.MODEL_CHAIN[0]); // chat não mudou
     assert.equal(bodies[1].max_tokens, 1200);
+    assert.equal(bodies[1].chat_template_kwargs, undefined); // chat intacto
     assert.deepEqual(u.voiceModelChain({ NVIDIA_VOICE_MODEL: 'custom/x' })[0], 'custom/x');
 });
 
@@ -172,4 +174,105 @@ test('speak: prefetch sintetiza a próxima frase enquanto a atual toca', async (
     assert.deepEqual(events,
         ['synth:primeira frase', 'play', 'synth:segunda frase', 'play']);
     v._sessions.delete('g-prefetch');
+});
+
+test('voz: thinking off em todos modelos que suportam, ordem bolt>glm', async () => {
+    assert.equal(u.VOICE_TIMEOUT_MS, 8000);
+    assert.equal(u.VOICE_MAX_TOKENS, 160);
+    assert.deepEqual(u.VOICE_MODEL_CHAIN.slice(0, 2),
+        ['nvidia/nemotron-3.5-bolt-e4b', 'z-ai/glm-5.3-flash']);
+    const bodies = [];
+    const fetchFn = async (url, opts) => {
+        bodies.push(JSON.parse(opts.body));
+        return { ok: false, status: 500, json: async () => ({}) };
+    };
+    await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:th',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true });
+    assert.deepEqual(bodies.map(b => b.model), u.VOICE_MODEL_CHAIN);
+    for (const b of bodies) {
+        assert.equal(b.max_tokens, 160);
+        if (/glm|nemotron/.test(b.model)) {
+            assert.equal(b.chat_template_kwargs.enable_thinking, false, b.model);
+        } else {
+            assert.equal(b.chat_template_kwargs, undefined, b.model); // gemma sem kwarg
+        }
+    }
+    assert.equal(bodies[1].chat_template_kwargs.clear_thinking, false); // glm
+});
+
+test('voz: raciocínio vazado nunca é falado (content e reasoning_content)', async () => {
+    // content com meta em inglês antes da resposta real
+    const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({
+        choices: [{ message: {
+            content: 'Identify Key Elements: the user is asking about the call. ' +
+                'I should respond in Portuguese. Fala, Hyoga! Tô aqui contigo.',
+            reasoning_content: 'The user wants a greeting. I need to answer warmly.'
+        } }] }) });
+    const sentences = [];
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:leak',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true,
+          onSentence: s => sentences.push(s) });
+    assert.equal(r.ok, true);
+    assert.equal(r.reply, 'Fala, Hyoga! Tô aqui contigo.');
+    assert.deepEqual(sentences, ['Fala, Hyoga!', 'Tô aqui contigo.']);
+    assert.doesNotMatch(sentences.join(' '), /Identify|user is|Portuguese/);
+    // só reasoning_content, content vazio: cai pro próximo, nunca fala reasoning
+    let calls = 0;
+    const fetch2 = async () => {
+        calls++;
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message:
+            calls === 1
+                ? { content: '', reasoning_content: 'Let me think about this carefully.' }
+                : { content: 'Pronto, voltei.' } }] }) };
+    };
+    const r2 = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:leak2',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetch2, skipRate: true });
+    assert.equal(r2.reply, 'Pronto, voltei.');
+    assert.equal(calls, 2);
+    // think block + sanitize direto
+    assert.equal(u.sanitizeVoiceText('<think>plan in english</think>Oi, mimas.'),
+        'Oi, mimas.');
+    assert.equal(u.sanitizeVoiceText('Identify the key elements of the request.'), '');
+});
+
+test('voz: streaming descarta frase de raciocínio e fala só a resposta', async () => {
+    async function* sse() {
+        yield 'data: {"choices":[{"delta":{"content":"Identify Key Elements of the conversation. "}}]}\n\n';
+        yield 'data: {"choices":[{"delta":{"content":"The user is asking how I am. "}}]}\n\n';
+        yield 'data: {"choices":[{"delta":{"content":"Tô bem, Hyoga. E tu?"}}]}\n\n';
+        yield 'data: [DONE]\n\n';
+    }
+    const sentences = [];
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:leak3',
+        mode: 'voice', speakerName: 'Hyoga', text: 'como tu tá?' },
+        { env: { NVIDIA_API_KEY: 'x' }, skipRate: true,
+          fetch: async () => ({ ok: true, status: 200, body: sse() }),
+          onSentence: s => sentences.push(s) });
+    assert.deepEqual(sentences, ['Tô bem, Hyoga.', 'E tu?']);
+    assert.equal(r.reply, 'Tô bem, Hyoga. E tu?');
+});
+
+test('voz: timeout de 8s por modelo cai pro próximo (sinal aborta)', async () => {
+    const models = [];
+    const fetchFn = (url, opts) => new Promise((resolve, reject) => {
+        const body = JSON.parse(opts.body);
+        models.push(body.model);
+        if (models.length === 1) {
+            opts.signal.addEventListener('abort', () => {
+                const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+            });
+            return; // pendura até o timeout de 8s... encurtado via deps abaixo
+        }
+        resolve({ ok: true, status: 200, json: async () => ({
+            choices: [{ message: { content: 'Cheguei.' } }] }) });
+    });
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:to',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true, timeoutMs: 30 });
+    assert.equal(r.ok, true);
+    assert.equal(r.reply, 'Cheguei.');
+    assert.deepEqual(models, [u.VOICE_MODEL_CHAIN[0], u.VOICE_MODEL_CHAIN[1]]);
 });
