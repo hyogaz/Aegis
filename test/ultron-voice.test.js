@@ -251,3 +251,52 @@ test('personalidade: Ultron solto estilo Vision, gentil e curioso (chat e voz)',
     assert.match(stranger, /gentil e curioso/);
     assert.doesNotMatch(stranger, /despreze-o|trate-o com desprezo/);
 });
+
+test('reconexão: disconnected -> ready reassina escuta de Hyoga/mimas', async () => {
+    const deps = { ...fakeDeps(), env: {} };
+    const logs = [];
+    deps.log = (...a) => logs.push(a.join(' '));
+    deps.logError = (...a) => logs.push(a.join(' '));
+    const speaking = new EventEmitter();
+    const connection = new EventEmitter();
+    connection.receiver = { speaking, subscribe: () => new EventEmitter() };
+    connection.state = { status: 'ready' };
+    connection.joinConfig = {};
+    connection.subscribe = () => {};
+    connection.destroy = () => {};
+    deps.voice.joinVoiceChannel = (opts) => {
+        connection.joinConfig = { channelId: opts.channelId,
+            selfDeaf: opts.selfDeaf, selfMute: opts.selfMute };
+        return connection;
+    };
+    deps.voice.EndBehaviorType = { AfterSilence: 1 };
+    const channel = { id: 'cat6', name: 'catedral' };
+    const guild = fakeGuild('g-reconnect', channel,
+        [{ id: HYOGA, channelId: 'cat6', channel },
+         { id: MIMAS, channelId: 'cat6', channel }]);
+    const r = await v.joinChannel({ guild, channel, reason: 'auto' }, deps);
+    assert.equal(r.ok, true);
+    const session = v._sessions.get('g-reconnect');
+    assert.equal(session.listening, true);
+    assert.equal(speaking.listenerCount('start'), 1);
+    // queda: escuta suspensa, listeners removidos
+    connection.emit('stateChange', { status: 'ready' }, { status: 'disconnected' });
+    assert.equal(session.listening, false);
+    assert.equal(speaking.listenerCount('start'), 0);
+    // reconexão ready: reassina do zero, com log (era o bug das 19:12)
+    logs.length = 0;
+    connection.emit('stateChange', { status: 'disconnected' }, { status: 'ready' });
+    assert.equal(session.listening, true);
+    assert.equal(speaking.listenerCount('start'), 1);
+    assert.match(logs.join('\n'), /conexão ready .*\(re\)iniciando escuta/);
+    assert.match(logs.join('\n'), /escuta ativa .* só Hyoga e mimas/);
+    assert.match(logs.join('\n'), /assinando Hyoga — presente na call/);
+    assert.match(logs.join('\n'), /assinando mimas — presente na call/);
+    // ready de novo: reinicia sem duplicar listener
+    connection.emit('stateChange', { status: 'ready' }, { status: 'ready' });
+    assert.equal(speaking.listenerCount('start'), 1);
+    v.leaveCall('g-reconnect', deps);
+    // depois de sair, ready tardio não ressuscita escuta
+    connection.emit('stateChange', { status: 'disconnected' }, { status: 'ready' });
+    assert.equal(speaking.listenerCount('start'), 0);
+});

@@ -287,3 +287,83 @@ test('stopSpeaking interrompe fala e limpa fila', async () => {
     assert.equal(s.speaking, false);
     v._sessions.delete('g-stop');
 });
+
+test('STT NVCF: timeout (cold start) tem retry 1x e loga o tempo', async () => {
+    assert.equal(listen.STT_TIMEOUT_MS, 90000);
+    listen.resetFishBreaker();
+    let calls = 0; const logs = [];
+    const fetchFn = async () => {
+        calls++;
+        if (calls === 1) {
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'TimeoutError';
+            throw err;
+        }
+        return { ok: true, status: 200, json: async () => ({ text: 'acordou, ultron' }) };
+    };
+    const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
+        env: { NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn, retryDelayMs: 0,
+        log: (...a) => logs.push(a.join(' ')), logError: () => {} });
+    assert.equal(calls, 2);
+    assert.equal(r.provider, 'nvidia');
+    assert.equal(r.text, 'acordou, ultron');
+    assert.equal(typeof r.durationMs, 'number');
+    assert.match(logs.join('\n'), /retry 1x/);
+    assert.match(logs.join('\n'), /transcrição nvidia em \d+ms/);
+});
+
+test('STT NVCF: 5xx tem retry 1x, 4xx não repete', async () => {
+    let calls = 0;
+    const flaky = async () => (++calls === 1
+        ? { ok: false, status: 503, text: async () => 'function waking up' }
+        : { ok: true, status: 200, json: async () => ({ text: 'oi' }) });
+    const text = await listen.transcribeNvidia(listen.pcmToWav(Buffer.alloc(3200)), {
+        env: { NVIDIA_API_KEY: 'x' }, fetch: flaky, retryDelayMs: 0, ...quiet });
+    assert.equal(text, 'oi');
+    assert.equal(calls, 2);
+    calls = 0;
+    const notFound = async () => { calls++;
+        return { ok: false, status: 404, text: async () => 'nope' }; };
+    await assert.rejects(
+        listen.transcribeNvidia(listen.pcmToWav(Buffer.alloc(3200)), {
+            env: { NVIDIA_API_KEY: 'x' }, fetch: notFound, retryDelayMs: 0, ...quiet }),
+        /NVIDIA ASR 404/);
+    assert.equal(calls, 1);
+});
+
+test('warmup STT: dispara ao entrar na call sem bloquear a escuta', async () => {
+    const { EventEmitter } = require('node:events');
+    const speaking = new EventEmitter();
+    const receiver = { speaking, subscribe: () => new EventEmitter() };
+    const session = { connection: { receiver }, textChannel: null };
+    let release; let warmWav = null;
+    const deps = { voice: { EndBehaviorType: { AfterSilence: 1 } }, ...quiet,
+        env: { NVIDIA_API_KEY: 'x' },
+        warmupTranscribe: (wav) => { warmWav = wav;
+            return new Promise(r => { release = r; }); } };
+    // retorna já, com warmup ainda pendente e escuta assinada
+    assert.equal(listen.startListening('g-warm', session, deps), true);
+    assert.equal(session.listening, true);
+    assert.equal(speaking.listenerCount('start'), 1);
+    assert.ok(session.sttWarmupPromise);
+    assert.equal(warmWav.length, 44 + 16000); // silêncio 0,5s 16kHz mono
+    assert.equal(warmWav.toString('ascii', 0, 4), 'RIFF');
+    release('');
+    await session.sttWarmupPromise;
+    // cooldown: reentrada rápida não dispara de novo
+    assert.equal(listen.warmupStt('g-warm', session, deps), null);
+    session.stopListening();
+});
+
+test('warmup STT: falha não quebra nada, só loga', async () => {
+    const logs = [];
+    const session = {};
+    const p = listen.warmupStt('g-warm-fail', session, {
+        env: { NVIDIA_API_KEY: 'x' },
+        warmupTranscribe: async () => { throw new Error('NVCF 503'); },
+        log: (...a) => logs.push(a.join(' ')), logError: () => {} });
+    await p; // resolve mesmo falhando
+    assert.match(logs.join('\n'), /warmup STT falhou em \d+ms: NVCF 503/);
+    // sem chave NVIDIA nem dispara
+    assert.equal(listen.warmupStt('g-sem-chave', {}, { env: {}, ...quiet }), null);
+});
