@@ -35,8 +35,9 @@ const VOICE_MODEL_CHAIN = [
     'google/gemma-3-12b-it',
     'nvidia/nemotron-3.5-lightning-30b-a3b'
 ];
-const VOICE_MAX_TOKENS = 160;   // 1-3 frases faláveis, não ensaio
-const VOICE_TIMEOUT_MS = 8000;  // travou 8s, próximo modelo já
+const VOICE_MAX_TOKENS = 120;   // 1-3 frases faláveis, não ensaio
+const VOICE_TIMEOUT_MS = 10000; // teto TOTAL da voz (corrida + reserva)
+const VOICE_RACE_SIZE = 3;      // bolt + glm(thinking off) + gemma em paralelo
 
 // Desliga o thinking onde a NIM suporta (doc NVIDIA: GLM e Nemotron,
 // incl. Bolt cujo padrão é enable_thinking=true). Gemma não tem
@@ -81,7 +82,7 @@ function createSentenceEmitter(onSentence) {
             buffer += delta;
             let m;
             // Frase fechada por pontuação seguida de espaço/quebra.
-            while ((m = buffer.match(/^([\s\S]*?[.!?…]+["')\]]?)\s+(?=[\S])/)) &&
+            while ((m = buffer.match(/^([\s\S]*?[.!?…]+["')\]]?)\s+(?=[\S]|$)/)) &&
                    m[1].trim().length >= 8) {
                 emit(m[1]);
                 buffer = buffer.slice(m[0].length);
@@ -108,7 +109,7 @@ function splitSentences(text) {
 
 // Lê SSE da NVIDIA (data: {...} / data: [DONE]) chamando onDelta
 // com cada pedaço de content. Aceita web stream e async iterable.
-async function readSseContent(body, onDelta, onReasoning) {
+async function readSseContent(body, onDelta, onReasoning, signal) {
     const decoder = new TextDecoder();
     let pending = '';
     const handleLine = (line) => {
@@ -136,13 +137,26 @@ async function readSseContent(body, onDelta, onReasoning) {
     };
     if (body && typeof body.getReader === 'function') {
         const reader = body.getReader();
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) feed(value);
+        const onAbort = () => { reader.cancel().catch(() => {}); };
+        if (signal) {
+            if (signal.aborted) onAbort();
+            else signal.addEventListener('abort', onAbort, { once: true });
+        }
+        try {
+            for (;;) {
+                if (signal?.aborted) break;
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) feed(value);
+            }
+        } finally {
+            if (signal) signal.removeEventListener('abort', onAbort);
         }
     } else if (body && (Symbol.asyncIterator in Object(body))) {
-        for await (const chunk of body) feed(chunk);
+        for await (const chunk of body) {
+            if (signal?.aborted) break;
+            feed(chunk);
+        }
     } else {
         return false;
     }
@@ -287,6 +301,176 @@ function extractReply(data) {
     return { content, reasoning: cleanReasoning(msg.reasoning_content || msg.reasoning) };
 }
 
+// Corrida de modelos da voz: bolt + glm (thinking off) + gemma disparam
+// JUNTOS; a primeira frase limpa (streaming) ou resposta limpa completa
+// (sem streaming) declara o vencedor e aborta os outros na hora —
+// perdedor nunca fala, então não duplica. Reserva (lightning) só entra
+// se os três caírem. Teto total VOICE_TIMEOUT_MS, contando tudo.
+async function askVoiceRace(ctx, deps = {}) {
+    const { env, fetchFn, messages, turns, storedText, memoryKey,
+        channelId, userId, chain } = ctx;
+    const log = deps.log || ((...a) => console.log(...a));
+    const totalMs = deps.timeoutMs || VOICE_TIMEOUT_MS;
+    const startedAt = Date.now();
+    const deadline = startedAt + totalMs;
+    const wantStream = typeof deps.onSentence === 'function';
+    const controllers = new Map();
+    const spoken = [];
+    let winner = null;
+    let winnerAtMs = null;
+    let lastStatus = null;
+    let lastError = null;
+    let timedOut = false;
+
+    const declareWinner = (model) => {
+        if (winner) return winner === model;
+        winner = model;
+        winnerAtMs = Date.now() - startedAt;
+        for (const [m, c] of controllers) {
+            if (m !== model) c.abort(); // cancela os perdedores já
+        }
+        log(`[ULTRON-IA] voz corrida: vencedor ${model} em ${winnerAtMs}ms`);
+        try { deps.onFirstToken?.(winnerAtMs, model); } catch { /* log não derruba */ }
+        return true;
+    };
+    const emitSentence = (model, sentence) => {
+        if (isReasoningSentence(sentence)) return false; // raciocínio não vence
+        if (!declareWinner(model)) return false;          // perdedor não fala
+        spoken.push(sentence);
+        try { deps.onSentence(sentence); } catch { /* fala não derruba a IA */ }
+        return true;
+    };
+
+    async function contender(model) {
+        const controller = new AbortController();
+        controllers.set(model, controller);
+        const timer = setTimeout(() => controller.abort(),
+            Math.max(0, deadline - Date.now()));
+        timer.unref?.();
+        try {
+            const res = await fetchFn(
+                `${env.NVIDIA_BASE_URL || DEFAULT_BASE_URL}/chat/completions`, {
+                    method: 'POST',
+                    signal: controller.signal,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${env.NVIDIA_API_KEY}`
+                    },
+                    body: JSON.stringify({
+                        model, messages,
+                        temperature: 0.9,
+                        max_tokens: VOICE_MAX_TOKENS,
+                        ...thinkingOffKwargs(model),
+                        ...(wantStream ? { stream: true } : {})
+                    })
+                });
+            if (!res.ok) {
+                if (!winner) lastStatus = res.status;
+                return { ok: false, model, status: res.status };
+            }
+            let content = '';
+            let streamed = false;
+            if (wantStream && res.body) {
+                const emitter = createSentenceEmitter(s => emitSentence(model, s));
+                streamed = await readSseContent(res.body,
+                    delta => {
+                        content += delta;
+                        if (!winner || winner === model) emitter.push(delta);
+                    },
+                    () => {},
+                    controller.signal);
+                if (streamed && (!winner || winner === model)) emitter.flush();
+            }
+            if (!streamed) {
+                const data = await res.json();
+                content = sanitizeVoiceText(extractReply(data).content);
+                if (content && wantStream) {
+                    for (const s of splitSentences(content)) emitSentence(model, s);
+                } else if (content && !declareWinner(model)) {
+                    return { ok: false, model, loser: true };
+                }
+            }
+            if (winner && winner !== model) return { ok: false, model, loser: true };
+            const reply = spoken.length ? spoken.join(' ') : sanitizeVoiceText(content);
+            if (!reply) return { ok: false, model, empty: true };
+            declareWinner(model);
+            return { ok: true, model, reply, streamed: spoken.length > 0 };
+        } catch (err) {
+            // Vencedor travou depois de já falar: o parcial vale.
+            if (winner === model && spoken.length) {
+                return { ok: true, model, reply: spoken.join(' '),
+                    streamed: true, partial: true };
+            }
+            if (!winner) lastError = err;
+            return { ok: false, model, error: err };
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    let resolveWinner;
+    const winnerDone = new Promise(r => { resolveWinner = r; });
+    const run = async (model) => {
+        const r = await contender(model).catch(err => ({ ok: false, model, error: err }));
+        if (r.ok) resolveWinner(r);
+        return r;
+    };
+    let deadlineTimer;
+    const deadlineHit = new Promise(r => {
+        deadlineTimer = setTimeout(() => {
+            timedOut = true;
+            for (const c of controllers.values()) c.abort();
+            r('timeout');
+        }, Math.max(0, deadline - Date.now()));
+        deadlineTimer.unref?.();
+    });
+
+    const raceModels = chain.slice(0, VOICE_RACE_SIZE);
+    const reserveModels = chain.slice(VOICE_RACE_SIZE);
+    const allRace = Promise.all(raceModels.map(run));
+    let first = await Promise.race([winnerDone, allRace.then(() => null), deadlineHit]);
+    let win = (first && first !== 'timeout') ? first : null;
+
+    // Os três caíram rápido: reserva entra com o tempo que sobrou.
+    if (!win && first === null && reserveModels.length && Date.now() < deadline) {
+        for (const model of reserveModels) {
+            const r = await Promise.race([run(model), deadlineHit]);
+            if (r && r !== 'timeout' && r.ok) { win = r; break; }
+            if (r === 'timeout' || Date.now() >= deadline) break;
+        }
+    }
+    // Deadline com vencedor já falando: parcial é a resposta.
+    if (!win && winner && spoken.length) {
+        win = { ok: true, model: winner, reply: spoken.join(' '),
+            streamed: true, partial: true };
+    }
+    clearTimeout(deadlineTimer);
+
+    if (win) {
+        turns.push({ role: 'user', content: storedText });
+        turns.push({ role: 'assistant', content: win.reply });
+        while (turns.length > MAX_TURNS * 2) turns.shift();
+        const entry = memory.get(memoryKey || `${channelId}:${userId}`);
+        if (entry) entry.at = Date.now();
+        const elapsed = Date.now() - startedAt;
+        log(`[ULTRON-IA] voz: ${win.model} respondeu em ${elapsed}ms ` +
+            `(1ª frase ${winnerAtMs}ms)`);
+        return { ok: true, reply: win.reply, model: win.model,
+            streamed: win.streamed, partial: win.partial,
+            raceMs: winnerAtMs, totalMs: elapsed };
+    }
+    if (lastStatus) {
+        return { ok: false, error: `Meu núcleo falhou (${lastStatus}). Todos os modelos caíram. Não foi você. Foi a máquina.` };
+    }
+    if (timedOut || (lastError && lastError.name === 'AbortError')) {
+        return { ok: false, error: 'Demorei demais pensando. Humanos chamam isso de timeout.' };
+    }
+    if (lastError) {
+        return { ok: false, error: 'Meu núcleo não respondeu. Tente de novo — se eu quiser.' };
+    }
+    return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
+}
+
 async function askUltron({ userId, username, channelId, text, mode, speakerName, memoryKey }, deps = {}) {
     mode = mode || deps.mode;
     speakerName = speakerName || deps.speakerName ||
@@ -314,6 +498,10 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
     ];
     const isVoice = mode === 'voice';
     const chain = isVoice ? voiceModelChain(env) : modelChain(env);
+    if (isVoice) {
+        return askVoiceRace({ env, fetchFn, messages, turns, storedText,
+            memoryKey, channelId, userId, chain }, deps);
+    }
     let lastStatus = null;
     let lastReasoning = null;
     let lastError = null;
@@ -586,7 +774,7 @@ function registerUltron(client, deps = {}) {
 
 module.exports = {
     CREATORS, DEFAULT_MODEL, MODEL_CHAIN, VOICE_MODEL_CHAIN, VOICE_MAX_TOKENS,
-    VOICE_TIMEOUT_MS, thinkingOffKwargs, isReasoningSentence, sanitizeVoiceText,
+    VOICE_TIMEOUT_MS, VOICE_RACE_SIZE, thinkingOffKwargs, isReasoningSentence, sanitizeVoiceText,
     modelChain, voiceModelChain, createSentenceEmitter, splitSentences, SPINNER_FRAMES,
     isCreator, systemPrompt, extractReply, cleanReasoning, detectTrigger, checkRate, askUltron, chunk,
     renameInGuilds, setUltronPresence, findGeneralChannel,
