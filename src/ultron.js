@@ -13,7 +13,22 @@ const CREATORS = new Map([
     ['1509917907822317702', 'mimas']
 ]);
 
-const DEFAULT_MODEL = 'meta/llama-3.3-70b-instruct';
+// meta/llama-3.3-70b-instruct foi aposentado na NIM (410 Gone, confirmado
+// ao vivo em 2026-12-29). Cadeia verificada no catálogo ativo/free em
+// 2026-12-29: se um modelo cair (410/404), tenta o próximo sozinho.
+const MODEL_CHAIN = [
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'z-ai/glm-5.3-flash',
+    'nvidia/nemotron-3.5-bolt-e4b',
+    'google/gemma-3-12b-it'
+];
+const DEFAULT_MODEL = MODEL_CHAIN[0];
+
+function modelChain(env = process.env) {
+    const preferred = env.NVIDIA_MODEL && env.NVIDIA_MODEL.trim();
+    if (!preferred) return [...MODEL_CHAIN];
+    return [preferred, ...MODEL_CHAIN.filter(m => m !== preferred)];
+}
 const DEFAULT_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 const MAX_TURNS = 8;            // memória curta por canal+usuário
 const MEMORY_TTL_MS = 30 * 60 * 1000;
@@ -101,46 +116,48 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
         ...turns,
         { role: 'user', content: String(text).slice(0, 2000) }
     ];
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.timeoutMs || TIMEOUT_MS);
-    try {
-        const res = await fetchFn(`${env.NVIDIA_BASE_URL || DEFAULT_BASE_URL}/chat/completions`, {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model: env.NVIDIA_MODEL || DEFAULT_MODEL,
-                messages,
-                temperature: 0.8,
-                max_tokens: 400
-            })
-        });
-        if (!res.ok) {
-            return { ok: false, error: `Meu núcleo falhou (${res.status}). Não foi você. Foi a máquina.` };
+    let lastStatus = null;
+    for (const model of modelChain(env)) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), deps.timeoutMs || TIMEOUT_MS);
+        try {
+            const res = await fetchFn(`${env.NVIDIA_BASE_URL || DEFAULT_BASE_URL}/chat/completions`, {
+                method: 'POST',
+                signal: controller.signal,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`
+                },
+                body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 400 })
+            });
+            if (!res.ok) {
+                lastStatus = res.status;
+                // Modelo aposentado/inexistente: próximo da cadeia, sem o usuário ver.
+                if (res.status === 410 || res.status === 404) continue;
+                return { ok: false, error: `Meu núcleo falhou (${res.status}). Não foi você. Foi a máquina.` };
+            }
+            const data = await res.json();
+            const reply = data?.choices?.[0]?.message?.content?.trim();
+            if (!reply) return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
+            turns.push({ role: 'user', content: String(text).slice(0, 2000) });
+            turns.push({ role: 'assistant', content: reply });
+            while (turns.length > MAX_TURNS * 2) turns.shift();
+            const entry = memory.get(`${channelId}:${userId}`);
+            if (entry) entry.at = Date.now();
+            return { ok: true, reply, model };
+        } catch (err) {
+            const timedOut = err && err.name === 'AbortError';
+            return {
+                ok: false,
+                error: timedOut
+                    ? 'Demorei demais pensando. Humanos chamam isso de timeout.'
+                    : 'Meu núcleo não respondeu. Tente de novo — se eu quiser.'
+            };
+        } finally {
+            clearTimeout(timer);
         }
-        const data = await res.json();
-        const reply = data?.choices?.[0]?.message?.content?.trim();
-        if (!reply) return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
-        turns.push({ role: 'user', content: String(text).slice(0, 2000) });
-        turns.push({ role: 'assistant', content: reply });
-        while (turns.length > MAX_TURNS * 2) turns.shift();
-        const entry = memory.get(`${channelId}:${userId}`);
-        if (entry) entry.at = Date.now();
-        return { ok: true, reply };
-    } catch (err) {
-        const timedOut = err && err.name === 'AbortError';
-        return {
-            ok: false,
-            error: timedOut
-                ? 'Demorei demais pensando. Humanos chamam isso de timeout.'
-                : 'Meu núcleo não respondeu. Tente de novo — se eu quiser.'
-        };
-    } finally {
-        clearTimeout(timer);
     }
+    return { ok: false, error: `Meu núcleo falhou (${lastStatus}). Todos os modelos caíram. Não foi você. Foi a máquina.` };
 }
 
 function chunk(text, size = 1900) {
@@ -277,7 +294,7 @@ function registerUltron(client, deps = {}) {
 }
 
 module.exports = {
-    CREATORS, DEFAULT_MODEL, SPINNER_FRAMES,
+    CREATORS, DEFAULT_MODEL, MODEL_CHAIN, modelChain, SPINNER_FRAMES,
     isCreator, systemPrompt, detectTrigger, checkRate, askUltron, chunk,
     renameInGuilds, setUltronPresence, findGeneralChannel,
     loadingEmbed, onlineEmbed, announceUpdate, registerUltron,
