@@ -3,16 +3,17 @@
 // resposta da IA (TTS) ao ser mencionado no chat. Escuta (STT) é a
 // próxima rodada; aqui ele não finge ouvir ninguém.
 //
-// TTS: Microsoft Edge TTS (msedge-tts), grátis, sem chave, voz
-// pt-BR-AntonioNeural com pitch -25% (grave/robótico). Roda no
-// Wispbyte (512MB) sem baixar modelo. Se o serviço cair, ele responde
-// só no texto e avisa — nunca trava o bot.
+// TTS principal: Fish Audio (voz do Senhor) se FISH_API_KEY +
+// FISH_VOICE_ID estiverem no env; sem chave ou em erro, cai pro
+// Microsoft Edge TTS (msedge-tts, grátis, pt-BR-AntonioNeural pitch
+// -25%). Chave só por env, nunca logada. Se tudo cair, responde só
+// no texto e avisa — nunca trava o bot.
 //
 // Música: reaproveita a conexão de voz do music.js (Discord só permite
 // uma por servidor). Se houver música tocando, pausa (ducking), fala,
 // e retoma. Rank/logs não são tocados.
 
-const { PassThrough } = require('node:stream');
+const { PassThrough, Readable } = require('node:stream');
 
 const CREATOR_IDS = new Set(['1524775374809202819', '1509917907822317702']); // Hyoga, mimas
 const TTS_VOICE = process.env.ULTRON_TTS_VOICE || 'pt-BR-AntonioNeural';
@@ -28,9 +29,47 @@ function voiceIntent(text) {
     return null;
 }
 
+async function synthesizeFish(clean, deps = {}) {
+    const env = deps.env || process.env;
+    const fetchFn = deps.fetch || globalThis.fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), deps.timeoutMs || 30000);
+    try {
+        const res = await fetchFn('https://api.fish.audio/v1/tts', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+                Authorization: `Bearer ${env.FISH_API_KEY}`,
+                'Content-Type': 'application/json',
+                model: env.FISH_MODEL || 's2.1-pro-free'
+            },
+            body: JSON.stringify({
+                text: clean,
+                reference_id: env.FISH_VOICE_ID,
+                format: 'mp3',
+                latency: 'balanced'
+            })
+        });
+        if (!res.ok || !res.body) throw new Error(`Fish Audio ${res.status}`);
+        return Readable.fromWeb(res.body);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function synthesize(text, deps = {}) {
     const clean = String(text).replace(/[*_`#>]/g, '').slice(0, MAX_SPEAK_CHARS);
     if (deps.synthesize) return deps.synthesize(clean);
+    const env = deps.env || process.env;
+    if (env.FISH_API_KEY && env.FISH_VOICE_ID) {
+        try {
+            return await synthesizeFish(clean, deps);
+        } catch {
+            // Fish caiu/sem crédito: Edge assume, sem expor a chave.
+            if (deps.edgeSynthesize) return deps.edgeSynthesize(clean);
+        }
+    }
+    if (deps.edgeSynthesize) return deps.edgeSynthesize(clean);
     const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
     const tts = new MsEdgeTTS();
     await tts.setMetadata(TTS_VOICE, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
@@ -168,6 +207,6 @@ function registerUltronVoice(client, deps = {}) {
 }
 
 module.exports = {
-    CREATOR_IDS, voiceIntent, synthesize, joinCreatorCall, speak,
+    CREATOR_IDS, voiceIntent, synthesize, synthesizeFish, joinCreatorCall, speak,
     leaveCall, maybeSpeakReply, registerUltronVoice, _sessions: sessions
 };
