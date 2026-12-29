@@ -58,7 +58,9 @@ async function synthesizeFish(clean, deps = {}) {
                 text: clean,
                 reference_id: env.FISH_VOICE_ID,
                 format: 'mp3',
-                latency: 'balanced'
+                // Voz ao vivo pede 'low' (primeiro áudio rápido);
+                // chat/menção fica no 'balanced' de sempre.
+                latency: deps.latency || env.FISH_LATENCY || 'balanced'
             })
         });
         if (!res.ok || !res.body) throw new Error(`Fish Audio ${res.status}`);
@@ -315,12 +317,27 @@ async function speak(guildId, text, deps = {}) {
     try {
         if (musicWasPlaying) deps.music.pause(guildId); // ducking
         session.connection.subscribe(session.player);
+        // Prefetch: sintetiza a próxima frase ENQUANTO a atual toca.
+        // Sem isso, cada frase pagava o TTS inteiro em silêncio entre
+        // uma e outra — era metade da demora percebida.
+        let prefetched = null;
+        const startSynth = (text) => synthesize(text, deps)
+            .then(stream => ({ stream }), error => ({ error }));
         while (session.queue.length && generation === (session.speakGeneration || 0)) {
             const next = session.queue.shift();
-            const stream = await synthesize(next, deps);
+            const current = prefetched && prefetched.text === next
+                ? prefetched.promise : startSynth(next);
+            prefetched = null;
+            if (session.queue.length) {
+                const upcoming = session.queue[0];
+                prefetched = { text: upcoming, promise: startSynth(upcoming) };
+            }
+            const { stream, error } = await current;
+            if (error) throw error;
             if (generation !== (session.speakGeneration || 0)) break; // calaram ele
             session.lastSpokenText = String(next);
             session.lastSpokenAt = Date.now();
+            try { deps.onSpeakStart?.(next); } catch { /* log não derruba a fala */ }
             const resource = voice.createAudioResource(stream, { inputType: voice.StreamType.Arbitrary });
             // Timeout por fala: player que nunca fica Idle (stream TTS
             // travado) não pode prender speaking=true e matar a escuta.

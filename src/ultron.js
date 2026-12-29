@@ -24,10 +24,114 @@ const MODEL_CHAIN = [
 ];
 const DEFAULT_MODEL = MODEL_CHAIN[0];
 
+// Voz é conversa ao vivo: modelo rápido que devolve content direto
+// primeiro (glm flash / bolt), reasoning grande só como reserva.
+// Chat mantém a cadeia atual. NVIDIA_VOICE_MODEL força outro.
+const VOICE_MODEL_CHAIN = [
+    'z-ai/glm-5.3-flash',
+    'nvidia/nemotron-3.5-bolt-e4b',
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'google/gemma-3-12b-it'
+];
+const VOICE_MAX_TOKENS = 220;   // 1-3 frases faláveis, não ensaio
+const VOICE_TIMEOUT_MS = 15000; // travou, próximo modelo já
+
 function modelChain(env = process.env) {
     const preferred = env.NVIDIA_MODEL && env.NVIDIA_MODEL.trim();
     if (!preferred) return [...MODEL_CHAIN];
     return [preferred, ...MODEL_CHAIN.filter(m => m !== preferred)];
+}
+
+function voiceModelChain(env = process.env) {
+    const preferred = env.NVIDIA_VOICE_MODEL && env.NVIDIA_VOICE_MODEL.trim();
+    if (!preferred) return [...VOICE_MODEL_CHAIN];
+    return [preferred, ...VOICE_MODEL_CHAIN.filter(m => m !== preferred)];
+}
+
+// Streaming -> frases: emite cada frase completa assim que fecha,
+// pra TTS começar a falar enquanto o resto ainda gera.
+function createSentenceEmitter(onSentence) {
+    let buffer = '';
+    let emitted = 0;
+    const emit = (raw) => {
+        const sentence = String(raw).trim();
+        if (!sentence) return;
+        emitted++;
+        try { onSentence(sentence); } catch { /* fala não derruba a IA */ }
+    };
+    return {
+        get emitted() { return emitted; },
+        push(delta) {
+            buffer += delta;
+            let m;
+            // Frase fechada por pontuação seguida de espaço/quebra.
+            while ((m = buffer.match(/^([\s\S]*?[.!?…]+["')\]]?)\s+(?=[\S])/)) &&
+                   m[1].trim().length >= 8) {
+                emit(m[1]);
+                buffer = buffer.slice(m[0].length);
+            }
+            // Frase longa sem ponto: corta numa vírgula/espaço pra não
+            // segurar a voz esperando o modelo terminar.
+            if (buffer.length > 140) {
+                const cut = Math.max(buffer.lastIndexOf(', ', 140),
+                    buffer.lastIndexOf(' ', 140));
+                if (cut > 40) { emit(buffer.slice(0, cut)); buffer = buffer.slice(cut + 1); }
+            }
+        },
+        flush() { emit(buffer); buffer = ''; }
+    };
+}
+
+function splitSentences(text) {
+    const out = [];
+    const emitter = createSentenceEmitter(s => out.push(s));
+    emitter.push(String(text || ''));
+    emitter.flush();
+    return out;
+}
+
+// Lê SSE da NVIDIA (data: {...} / data: [DONE]) chamando onDelta
+// com cada pedaço de content. Aceita web stream e async iterable.
+async function readSseContent(body, onDelta, onReasoning) {
+    const decoder = new TextDecoder();
+    let pending = '';
+    const handleLine = (line) => {
+        const t = line.trim();
+        if (!t.startsWith('data:')) return;
+        const data = t.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        let json;
+        try { json = JSON.parse(data); } catch { return; }
+        const delta = json?.choices?.[0]?.delta || {};
+        const content = typeof delta.content === 'string' ? delta.content
+            : Array.isArray(delta.content)
+                ? delta.content.map(c => c?.text || '').join('') : '';
+        if (content) onDelta(content);
+        const reasoning = delta.reasoning_content || delta.reasoning;
+        if (reasoning && onReasoning) onReasoning(String(reasoning));
+    };
+    const feed = (chunk) => {
+        pending += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+        let idx;
+        while ((idx = pending.indexOf('\n')) >= 0) {
+            handleLine(pending.slice(0, idx));
+            pending = pending.slice(idx + 1);
+        }
+    };
+    if (body && typeof body.getReader === 'function') {
+        const reader = body.getReader();
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) feed(value);
+        }
+    } else if (body && (Symbol.asyncIterator in Object(body))) {
+        for await (const chunk of body) feed(chunk);
+    } else {
+        return false;
+    }
+    if (pending.trim()) handleLine(pending);
+    return true;
 }
 const DEFAULT_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 const MAX_TURNS = 8;            // memória curta por canal+usuário
@@ -161,11 +265,16 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
         ...turns,
         { role: 'user', content: storedText }
     ];
+    const isVoice = mode === 'voice';
+    const chain = isVoice ? voiceModelChain(env) : modelChain(env);
     let lastStatus = null;
     let lastReasoning = null;
-    for (const model of modelChain(env)) {
+    let lastError = null;
+    for (const model of chain) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), deps.timeoutMs || TIMEOUT_MS);
+        const timeoutMs = deps.timeoutMs || (isVoice ? VOICE_TIMEOUT_MS : TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const wantStream = isVoice && typeof deps.onSentence === 'function';
         try {
             const res = await fetchFn(`${env.NVIDIA_BASE_URL || DEFAULT_BASE_URL}/chat/completions`, {
                 method: 'POST',
@@ -174,19 +283,53 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${apiKey}`
                 },
-                body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 1200 })
+                body: JSON.stringify({
+                    model, messages,
+                    temperature: isVoice ? 0.9 : 0.8,
+                    max_tokens: isVoice ? VOICE_MAX_TOKENS : 1200,
+                    ...(wantStream ? { stream: true } : {})
+                })
             });
             if (!res.ok) {
                 lastStatus = res.status;
                 // Modelo aposentado/inexistente: próximo da cadeia, sem o usuário ver.
-                if (res.status === 410 || res.status === 404) continue;
+                // Na voz, qualquer erro tenta o próximo: conversa não espera.
+                if (res.status === 410 || res.status === 404 || isVoice) continue;
                 return { ok: false, error: `Meu núcleo falhou (${res.status}). Não foi você. Foi a máquina.` };
             }
-            const data = await res.json();
-            const { content, reasoning } = extractReply(data);
-            // Modelo reasoning (nemotron) às vezes gasta tudo pensando e
-            // devolve content vazio: tenta o próximo da cadeia em vez de
+            let content = '';
+            let reasoning = '';
+            let streamed = false;
+            const emitter = wantStream ? createSentenceEmitter(deps.onSentence) : null;
+            if (wantStream && res.body) {
+                let firstDeltaAt = null;
+                const tReq = Date.now();
+                streamed = await readSseContent(res.body,
+                    delta => {
+                        if (firstDeltaAt === null) {
+                            firstDeltaAt = Date.now() - tReq;
+                            deps.onFirstToken?.(firstDeltaAt, model);
+                        }
+                        content += delta;
+                        emitter.push(delta);
+                    },
+                    r => { reasoning += r; });
+                if (streamed) emitter.flush();
+            }
+            if (!streamed) {
+                const data = await res.json();
+                ({ content, reasoning } = extractReply(data));
+                if (emitter && content) {
+                    for (const sentence of splitSentences(content)) deps.onSentence(sentence);
+                }
+            } else {
+                content = content.trim();
+                reasoning = cleanReasoning(reasoning);
+            }
+            // Modelo reasoning às vezes gasta tudo pensando e devolve
+            // content vazio: tenta o próximo da cadeia em vez de
             // responder "Silêncio". Reasoning limpo é último recurso.
+            // Se já falou alguma frase, o parcial vale como resposta.
             if (!content) {
                 if (reasoning && !lastReasoning) lastReasoning = { reasoning, model };
                 continue;
@@ -197,8 +340,12 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
             while (turns.length > MAX_TURNS * 2) turns.shift();
             const entry = memory.get(memoryKey || `${channelId}:${userId}`);
             if (entry) entry.at = Date.now();
-            return { ok: true, reply, model };
+            return { ok: true, reply, model, streamed: !!emitter?.emitted };
         } catch (err) {
+            lastError = err;
+            // Na voz, timeout/erro de um modelo não encerra a conversa:
+            // o próximo da cadeia (rápido) assume.
+            if (isVoice) continue;
             const timedOut = err && err.name === 'AbortError';
             return {
                 ok: false,
@@ -216,6 +363,12 @@ async function askUltron({ userId, username, channelId, text, mode, speakerName,
         turns.push({ role: 'assistant', content: reply });
         while (turns.length > MAX_TURNS * 2) turns.shift();
         return { ok: true, reply, model: lastReasoning.model, fromReasoning: true };
+    }
+    if (!lastStatus && lastError) {
+        const timedOut = lastError.name === 'AbortError';
+        return { ok: false, error: timedOut
+            ? 'Demorei demais pensando. Humanos chamam isso de timeout.'
+            : 'Meu núcleo não respondeu. Tente de novo — se eu quiser.' };
     }
     if (!lastStatus) return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
     return { ok: false, error: `Meu núcleo falhou (${lastStatus}). Todos os modelos caíram. Não foi você. Foi a máquina.` };
@@ -364,7 +517,8 @@ function registerUltron(client, deps = {}) {
 }
 
 module.exports = {
-    CREATORS, DEFAULT_MODEL, MODEL_CHAIN, modelChain, SPINNER_FRAMES,
+    CREATORS, DEFAULT_MODEL, MODEL_CHAIN, VOICE_MODEL_CHAIN, VOICE_MAX_TOKENS,
+    modelChain, voiceModelChain, createSentenceEmitter, splitSentences, SPINNER_FRAMES,
     isCreator, systemPrompt, extractReply, cleanReasoning, detectTrigger, checkRate, askUltron, chunk,
     renameInGuilds, setUltronPresence, findGeneralChannel,
     loadingEmbed, onlineEmbed, announceUpdate, registerUltron,

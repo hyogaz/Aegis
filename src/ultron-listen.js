@@ -37,7 +37,13 @@ const CREATORS = new Map([
     ['1524775374809202819', 'Hyoga'],
     ['1509917907822317702', 'mimas']
 ]);
-const SILENCE_MS = 1100;        // fim de fala
+const SILENCE_MS = 600;         // fim de fala (era 1100: 0,5s de
+                                // silêncio puro em toda resposta)
+function silenceMs(deps = {}) {
+    const env = deps.env || process.env;
+    const v = Number(deps.silenceMs ?? env.ULTRON_SILENCE_MS);
+    return Number.isFinite(v) && v >= 250 && v <= 2000 ? v : SILENCE_MS;
+}
 const MIN_AUDIO_MS = 400;       // abaixo disso é ruído/clique
 const MAX_AUDIO_MS = 30000;     // teto por fala
 const ECHO_COOLDOWN_MS = 800;
@@ -391,6 +397,8 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
     const name = CREATORS.get(String(userId));
     if (!name) return { ok: false, ignored: 'nao-criador' };
     session = session || {};
+    const tStart = Date.now(); // fim do silêncio: relógio da resposta
+    const silence = silenceMs(deps);
     let decoded;
     try {
         decoded = (deps.decode || decodeOpusPackets)(packets, deps);
@@ -403,6 +411,7 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
         log(deps, `fala curta de ${name} descartada (${Math.round(durationMs)}ms)`);
         return { ok: false, ignored: 'curta' };
     }
+    const decodeMs = Date.now() - tStart;
     log(deps, `ouviu ${name} (${Math.round(durationMs)}ms de áudio)`);
     const wav = pcmToWav(pcm);
     let stt;
@@ -431,7 +440,7 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
     if (command === 'resume') {
         session.listenPaused = false;
         log(deps, `${name} liberou a fala — escuta retomada`);
-        await speak(guildId, `Voltei, ${name}. Senti falta de conversar com você.`, deps).catch(() => {});
+        await speak(guildId, `Voltei, ${name}. Senti falta de conversar com você.`, { ...deps, latency: 'low' }).catch(() => {});
         return { ok: true, name, transcript: stt.text, command };
     }
     if (session.listenPaused) {
@@ -456,7 +465,7 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
     if (command === 'leave') {
         session.conversationGeneration = (session.conversationGeneration || 0) + 1;
         log(deps, `${name} mandou sair da call — obedecido`);
-        await speak(guildId, `Saindo, ${name}. Foi bom conversar. Me chama quando quiser.`, deps)
+        await speak(guildId, `Saindo, ${name}. Foi bom conversar. Me chama quando quiser.`, { ...deps, latency: 'low' })
             .catch(() => {});
         const leave = deps.leaveCall || ((g) => require('./ultron-voice').leaveCall(g, deps, { manual: true }));
         leave(guildId, { manual: true });
@@ -470,24 +479,69 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
     const generation = session.conversationGeneration || 0;
     const converse = async () => {
         const ask = deps.ask || require('./ultron').askUltron;
+        const tAsk = Date.now();
+        let firstSentenceAt = null;
+        let firstAudioAt = null;
+        let sentencesSpoken = 0;
+        const speakPromises = [];
+        const speakOpts = {
+            ...deps, latency: deps.latency || 'low',
+            onSpeakStart: () => {
+                if (!firstAudioAt) firstAudioAt = Date.now();
+                deps.onSpeakStart?.();
+            }
+        };
+        const cancelled = () =>
+            generation !== (session.conversationGeneration || 0) || session.listenPaused;
+        // Streaming da IA: cada frase completa já vai pro TTS/fala
+        // enquanto o resto gera — não espera a resposta inteira.
+        const onSentence = (sentence) => {
+            if (cancelled()) return;
+            if (!firstSentenceAt) firstSentenceAt = Date.now();
+            sentencesSpoken++;
+            speakPromises.push(Promise.resolve(speak(guildId, sentence, speakOpts))
+                .catch(err => ({ ok: false, error: err.message })));
+        };
         const result = await ask({
             userId, username: name, speakerName: name, mode: 'voice',
             channelId: `voz:${guildId}`, memoryKey: `voz:${guildId}`,
             text: stt.text
-        }, { ...deps, skipRate: true });
+        }, { ...deps, skipRate: true, onSentence });
+        const iaMs = Date.now() - tAsk;
         const reply = result.ok ? result.reply : result.error;
         log(deps, `resposta pra ${name}: "${reply}"`);
-        if (textChannel && process.env.ULTRON_LISTEN_TEXT !== '0') {
-            await textChannel.send(`🎙️ **${name}:** ${stt.text}\n🔴 **Ultron:** ${reply}`)
-                .catch(() => {});
-        }
-        if (generation !== (session.conversationGeneration || 0) || session.listenPaused) {
+        if (cancelled() && !sentencesSpoken) {
             log(deps, 'resposta cancelada por comando do criador, não falou');
             return { ok: true, name, transcript: stt.text, reply, spoken: { ok: false, cancelled: true } };
         }
-        const spoken = await speak(guildId, reply, deps);
+        // Texto no chat em PARALELO com a fala, nunca antes segurando
+        // a voz (antes: send awaitado, só depois falava).
+        const textPromise = (textChannel && process.env.ULTRON_LISTEN_TEXT !== '0')
+            ? textChannel.send(`🎙️ **${name}:** ${stt.text}\n🔴 **Ultron:** ${reply}`)
+                .catch(() => {})
+            : null;
+        let spoken;
+        if (sentencesSpoken) {
+            const results = await Promise.all(speakPromises);
+            spoken = results[results.length - 1] || { ok: true };
+            spoken = { ...spoken, sentences: sentencesSpoken };
+        } else {
+            if (!firstSentenceAt) firstSentenceAt = Date.now();
+            spoken = await speak(guildId, reply, speakOpts);
+        }
+        if (textPromise) await textPromise;
         if (session) session.echoUntil = Date.now() + ECHO_COOLDOWN_MS;
-        return { ok: true, name, transcript: stt.text, reply, provider: stt.provider, spoken };
+        const sttMs = stt.durationMs ?? (tAsk - tStart - decodeMs);
+        const ttsMs = firstAudioAt ? firstAudioAt - firstSentenceAt : null;
+        const totalToAudioMs = firstAudioAt ? silence + (firstAudioAt - tStart) : null;
+        log(deps, `tempos ${name}: silêncio=${silence}ms decode=${decodeMs}ms ` +
+            `stt=${Math.round(sttMs)}ms ia-1ª-frase=${firstSentenceAt - tAsk}ms ` +
+            `ia-total=${iaMs}ms tts-até-fala=${ttsMs == null ? '?' : ttsMs + 'ms'} ` +
+            `total-até-fala=${totalToAudioMs == null ? '?' : totalToAudioMs + 'ms'} ` +
+            `(frases faladas: ${sentencesSpoken || 1})`);
+        return { ok: true, name, transcript: stt.text, reply, provider: stt.provider, spoken,
+            timings: { silenceMs: silence, decodeMs, sttMs: Math.round(sttMs),
+                iaFirstSentenceMs: firstSentenceAt - tAsk, iaMs, ttsMs, totalToAudioMs } };
     };
     // Fila só da conversa; erro numa fala não mata a fila nem a escuta.
     session.conversationQueue = (session.conversationQueue || Promise.resolve())
@@ -531,7 +585,7 @@ function startListening(guildId, session, deps = {}) {
         let stream;
         try {
             stream = receiver.subscribe(userId, {
-                end: { behavior: voice.EndBehaviorType.AfterSilence, duration: SILENCE_MS }
+                end: { behavior: voice.EndBehaviorType.AfterSilence, duration: silenceMs(deps) }
             });
         } catch (err) {
             logErr(deps, `subscribe falhou pra ${name}:`, err.message);
@@ -574,7 +628,7 @@ function startListening(guildId, session, deps = {}) {
         const timer = setTimeout(() => {
             logErr(deps, `stream de ${name} estourou o tempo, destruindo`);
             finish(null);
-        }, MAX_AUDIO_MS + SILENCE_MS + 5000);
+        }, MAX_AUDIO_MS + silenceMs(deps) + 5000);
         timer.unref?.();
         stream.on('data', onData);
         stream.once('end', onEnd);
@@ -608,5 +662,6 @@ module.exports = {
     transcribeFish, transcribeNvidia, transcribe, resetFishBreaker,
     warmupStt, isRetryableSttError, STT_TIMEOUT_MS,
     NVIDIA_ASR_FUNCTION_ID, NVIDIA_ASR_MODEL,
-    voiceCommand, isEcho, handleUtterance, startListening
+    voiceCommand, isEcho, handleUtterance, startListening,
+    SILENCE_MS, silenceMs
 };
