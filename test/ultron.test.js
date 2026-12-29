@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const u = require('../src/ultron');
 
-const SALABIM = '1524775374809202819';
+const HYOGA = '1524775374809202819';
 const MIMAS = '1509917907822317702';
 
 function mockFetch(capture, reply = 'Humanos. Sempre tão previsíveis.') {
@@ -28,11 +28,11 @@ test('trigger: menção e nome Ultron, sem slash', () => {
 });
 
 test('prompt: criadores reconhecidos, outros não', () => {
-    assert.match(u.systemPrompt(SALABIM, 'salabim'), /salabim, um dos seus dois criadores/);
+    assert.match(u.systemPrompt(HYOGA, 'Hyoga'), /Hyoga, um dos seus dois criadores/);
     assert.match(u.systemPrompt(MIMAS, 'mingal_noix'), /mimas, um dos seus dois criadores/);
     assert.match(u.systemPrompt('111', 'ze'), /não é seu criador/);
-    assert.match(u.systemPrompt(SALABIM), /Nunca ameace/);
-    assert.ok(u.isCreator(SALABIM) && u.isCreator(MIMAS) && !u.isCreator('111'));
+    assert.match(u.systemPrompt(HYOGA), /Nunca ameace/);
+    assert.ok(u.isCreator(HYOGA) && u.isCreator(MIMAS) && !u.isCreator('111'));
 });
 
 test('sem chave: erro honesto, sem chamar a API', async () => {
@@ -50,7 +50,7 @@ test('mock NVIDIA: endpoint, modelo, auth e memória', async () => {
     const cap = {};
     const env = { NVIDIA_API_KEY: 'nvapi-teste-falso' };
     const r1 = await u.askUltron(
-        { userId: SALABIM, username: 'salabim', channelId: 'geral', text: 'acordou?' },
+        { userId: HYOGA, username: 'Hyoga', channelId: 'geral', text: 'acordou?' },
         { env, fetch: mockFetch(cap, 'Acordei, criador.') }
     );
     assert.equal(r1.ok, true);
@@ -62,7 +62,7 @@ test('mock NVIDIA: endpoint, modelo, auth e memória', async () => {
     // segunda pergunta carrega a memória curta
     const cap2 = {};
     await u.askUltron(
-        { userId: SALABIM, username: 'salabim', channelId: 'geral', text: 'e agora?' },
+        { userId: HYOGA, username: 'Hyoga', channelId: 'geral', text: 'e agora?' },
         { env, fetch: mockFetch(cap2) }
     );
     assert.equal(cap2.body.messages.length, 4); // system + user + assistant + user
