@@ -8,13 +8,17 @@
 // IA (com o nome de quem falou) -> resposta falada via Fish/Edge
 // (ultron-voice.speak) + texto no último canal de texto, se houver.
 //
-// STT principal: Fish Audio ASR (POST api.fish.audio/v1/asr,
-// model: transcribe-2-pro, language pt-BR) com a FISH_API_KEY que
-// já existe — a chave precisa do escopo stt:write no Fish; se não
-// tiver (401/403) ou cair, tenta NVIDIA (integrate.api.nvidia.com
-// /v1/audio/transcriptions, multipart) com a NVIDIA_API_KEY.
-// Nenhuma chave é logada. Sem STT, ele avisa uma vez no texto e
-// continua falando respostas de menção normalmente.
+// STT principal: NVIDIA Parakeet 1.1B RNNT Multilingual (pt-BR)
+// hospedado no NVCF — NÃO é integrate.api.nvidia.com (esse é só LLM,
+// /audio/transcriptions lá dá 404). Endpoint HTTP oficial:
+// https://<function-id>.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions
+// multipart file + language=multi, Bearer NVIDIA_API_KEY (nvapi).
+// Function ID público do modelo (build.nvidia.com/nvidia/
+// parakeet-1_1b-rnnt-multilingual-asr/api); NVIDIA_ASR_FUNCTION_ID
+// troca se a NVIDIA rotacionar. Reserva: Fish Audio ASR — ao vivo
+// deu 402 (sem crédito/escopo stt), então tem circuit breaker:
+// 401/402/403 pula o Fish por 30min. Nenhuma chave é logada;
+// corpo de erro vai pro log truncado pra diagnosticar.
 //
 // Comandos falados dos criadores: "sai da call", "cala a boca/para de
 // falar" (interrompe na hora), "fica quieto/silêncio" (pausa até
@@ -80,6 +84,16 @@ function cleanTranscript(raw) {
         .replace(/\s+/g, ' ').trim();
 }
 
+// Corpo de erro truncado pro log, sem vazar chave.
+async function errorDetail(res, secret) {
+    try {
+        let body = await res.text();
+        if (secret) body = body.split(secret).join('[chave]');
+        body = body.replace(/\s+/g, ' ').trim().slice(0, 300);
+        return body ? `: ${body}` : '';
+    } catch { return ''; }
+}
+
 async function transcribeFish(wav, deps = {}) {
     const env = deps.env || process.env;
     const fetchFn = deps.fetch || globalThis.fetch;
@@ -95,36 +109,68 @@ async function transcribeFish(wav, deps = {}) {
         },
         body: form
     });
-    if (!res.ok) throw new Error(`Fish ASR ${res.status}`);
+    if (!res.ok) {
+        const err = new Error(`Fish ASR ${res.status}${await errorDetail(res, env.FISH_API_KEY)}`);
+        err.status = res.status;
+        throw err;
+    }
     const data = await res.json();
     return cleanTranscript(data?.text);
 }
+
+// Parakeet 1.1B RNNT Multilingual: 25 idiomas incl. pt-BR, hospedado
+// no NVCF. language=multi = detecção automática (perfil padrão);
+// NVIDIA_ASR_LANGUAGE força outro código. model só vai se o dono
+// definir NVIDIA_ASR_MODEL (identificador interno do NIM).
+const NVIDIA_ASR_FUNCTION_ID = '71203149-d3b7-4460-8231-1be2543a1fca';
+const NVIDIA_ASR_MODEL = 'nvidia/parakeet-1_1b-rnnt-multilingual-asr';
 
 async function transcribeNvidia(wav, deps = {}) {
     const env = deps.env || process.env;
     const fetchFn = deps.fetch || globalThis.fetch;
     const form = new FormData();
     form.append('file', new Blob([wav], { type: 'audio/wav' }), 'fala.wav');
-    form.append('language', 'pt-BR');
+    form.append('language', env.NVIDIA_ASR_LANGUAGE || 'multi');
     if (env.NVIDIA_ASR_MODEL) form.append('model', env.NVIDIA_ASR_MODEL);
-    const res = await fetchFn(
-        `${env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1'}/audio/transcriptions`,
+    const functionId = env.NVIDIA_ASR_FUNCTION_ID || NVIDIA_ASR_FUNCTION_ID;
+    const url = env.NVIDIA_ASR_URL ||
+        `https://${functionId}.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions`;
+    const res = await fetchFn(url,
         { method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || 30000), headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` }, body: form });
-    if (!res.ok) throw new Error(`NVIDIA ASR ${res.status}`);
+    if (!res.ok) {
+        const err = new Error(`NVIDIA ASR ${res.status}${await errorDetail(res, env.NVIDIA_API_KEY)}`);
+        err.status = res.status;
+        throw err;
+    }
     const data = await res.json();
     return cleanTranscript(data?.text);
 }
 
+// Circuit breaker do Fish: 401/402/403 = sem crédito/escopo, insistir
+// a cada fala só atrasa. Pula por 30min e vai direto NVIDIA.
+const FISH_BREAKER_MS = 30 * 60 * 1000;
+let fishBlockedUntil = 0;
+function resetFishBreaker() { fishBlockedUntil = 0; }
+
 async function transcribe(wav, deps = {}) {
     const env = deps.env || process.env;
+    const now = deps.now ? deps.now() : Date.now();
     const errors = [];
-    if (env.FISH_API_KEY) {
-        try { return { text: await transcribeFish(wav, deps), provider: 'fish' }; }
-        catch (err) { errors.push(err.message); }
-    }
     if (env.NVIDIA_API_KEY) {
         try { return { text: await transcribeNvidia(wav, deps), provider: 'nvidia' }; }
         catch (err) { errors.push(err.message); }
+    }
+    if (env.FISH_API_KEY && now >= fishBlockedUntil) {
+        try { return { text: await transcribeFish(wav, deps), provider: 'fish' }; }
+        catch (err) {
+            errors.push(err.message);
+            if ([401, 402, 403].includes(err.status)) {
+                fishBlockedUntil = now + FISH_BREAKER_MS;
+                errors.push('Fish ASR pausado por 30min (sem crédito/escopo)');
+            }
+        }
+    } else if (env.FISH_API_KEY) {
+        errors.push('Fish ASR pausado (circuit breaker)');
     }
     return { text: '', provider: null, errors };
 }
@@ -376,6 +422,7 @@ function startListening(guildId, session, deps = {}) {
 
 module.exports = {
     CREATORS, pcmToWav, decodeOpusPackets, cleanTranscript,
-    transcribeFish, transcribeNvidia, transcribe,
+    transcribeFish, transcribeNvidia, transcribe, resetFishBreaker,
+    NVIDIA_ASR_FUNCTION_ID, NVIDIA_ASR_MODEL,
     voiceCommand, isEcho, handleUtterance, startListening
 };
