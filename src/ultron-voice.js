@@ -110,6 +110,13 @@ async function joinCreatorCall(message, deps = {}) {
         });
         session.ownConnection = true;
     }
+    if (message.channel) session.textChannel = message.channel;
+    // Escuta livre só dos criadores (ultron-listen). Falha aqui não
+    // impede ele de falar.
+    try {
+        (deps.listen || require('./ultron-listen'))
+            .startListening(message.guild.id, session, deps);
+    } catch (err) { console.error('[ULTRON-ESCUTA]', err.message); }
     return { ok: true, channel: voiceChannel, session };
 }
 
@@ -155,6 +162,7 @@ function leaveCall(guildId, deps = {}) {
     const session = sessions.get(guildId);
     if (!session) return { ok: false };
     session.queue.length = 0;
+    try { session.stopListening?.(); } catch { /* ok */ }
     try { session.player.stop(true); } catch { /* já parado */ }
     if (session.ownConnection) {
         try { session.connection?.destroy(); } catch { /* já caiu */ }

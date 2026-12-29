@@ -100,6 +100,29 @@ function historyFor(channelId, userId, now = Date.now()) {
     return entry.turns;
 }
 
+function cleanReasoning(raw) {
+    if (!raw) return '';
+    let t = String(raw).replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+        .replace(/<\/?think>/gi, ' ').trim();
+    // Reasoning costuma narrar o plano; a resposta, quando existe, vem
+    // no último parágrafo. Sem parágrafo aproveitável, descarta.
+    const paras = t.split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
+    t = paras.length ? paras[paras.length - 1] : '';
+    if (/^(o usuário|the user|preciso|i need|vou responder|resposta:)/i.test(t)) {
+        t = t.replace(/^resposta:\s*/i, '');
+        if (/^(o usuário|the user|preciso|i need|vou responder)/i.test(t)) return '';
+    }
+    return t.slice(0, 1500);
+}
+
+function extractReply(data) {
+    const msg = data?.choices?.[0]?.message || {};
+    const content = typeof msg.content === 'string' ? msg.content.trim()
+        : Array.isArray(msg.content)
+            ? msg.content.map(c => c?.text || '').join('').trim() : '';
+    return { content, reasoning: cleanReasoning(msg.reasoning_content || msg.reasoning) };
+}
+
 async function askUltron({ userId, username, channelId, text }, deps = {}) {
     const env = deps.env || process.env;
     const fetchFn = deps.fetch || globalThis.fetch;
@@ -107,7 +130,7 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
     if (!apiKey) {
         return { ok: false, error: 'IA não configurada. Meus criadores ainda não ligaram meu núcleo.' };
     }
-    if (!checkRate(String(userId))) {
+    if (!deps.skipRate && !checkRate(String(userId))) {
         return { ok: false, error: 'Você fala demais. Respire. Eu espero — tenho todo o tempo do mundo.' };
     }
     const turns = historyFor(channelId, userId);
@@ -117,6 +140,7 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
         { role: 'user', content: String(text).slice(0, 2000) }
     ];
     let lastStatus = null;
+    let lastReasoning = null;
     for (const model of modelChain(env)) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), deps.timeoutMs || TIMEOUT_MS);
@@ -128,7 +152,7 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${apiKey}`
                 },
-                body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 400 })
+                body: JSON.stringify({ model, messages, temperature: 0.8, max_tokens: 1200 })
             });
             if (!res.ok) {
                 lastStatus = res.status;
@@ -137,8 +161,15 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
                 return { ok: false, error: `Meu núcleo falhou (${res.status}). Não foi você. Foi a máquina.` };
             }
             const data = await res.json();
-            const reply = data?.choices?.[0]?.message?.content?.trim();
-            if (!reply) return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
+            const { content, reasoning } = extractReply(data);
+            // Modelo reasoning (nemotron) às vezes gasta tudo pensando e
+            // devolve content vazio: tenta o próximo da cadeia em vez de
+            // responder "Silêncio". Reasoning limpo é último recurso.
+            if (!content) {
+                if (reasoning && !lastReasoning) lastReasoning = { reasoning, model };
+                continue;
+            }
+            const reply = content;
             turns.push({ role: 'user', content: String(text).slice(0, 2000) });
             turns.push({ role: 'assistant', content: reply });
             while (turns.length > MAX_TURNS * 2) turns.shift();
@@ -157,6 +188,14 @@ async function askUltron({ userId, username, channelId, text }, deps = {}) {
             clearTimeout(timer);
         }
     }
+    if (lastReasoning) {
+        const reply = lastReasoning.reasoning;
+        turns.push({ role: 'user', content: String(text).slice(0, 2000) });
+        turns.push({ role: 'assistant', content: reply });
+        while (turns.length > MAX_TURNS * 2) turns.shift();
+        return { ok: true, reply, model: lastReasoning.model, fromReasoning: true };
+    }
+    if (!lastStatus) return { ok: false, error: 'Silêncio. Até eu, às vezes, escolho não responder.' };
     return { ok: false, error: `Meu núcleo falhou (${lastStatus}). Todos os modelos caíram. Não foi você. Foi a máquina.` };
 }
 
@@ -304,7 +343,7 @@ function registerUltron(client, deps = {}) {
 
 module.exports = {
     CREATORS, DEFAULT_MODEL, MODEL_CHAIN, modelChain, SPINNER_FRAMES,
-    isCreator, systemPrompt, detectTrigger, checkRate, askUltron, chunk,
+    isCreator, systemPrompt, extractReply, cleanReasoning, detectTrigger, checkRate, askUltron, chunk,
     renameInGuilds, setUltronPresence, findGeneralChannel,
     loadingEmbed, onlineEmbed, announceUpdate, registerUltron,
     _memory: memory, _rate: rate
