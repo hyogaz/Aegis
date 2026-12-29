@@ -16,7 +16,7 @@ test('STT local é o principal; nuvem nem é chamada', async () => {
         localTranscribe: async () => 'oi ultron, tudo bem?',
         ...quiet });
     assert.equal(r.provider, 'local');
-    assert.equal(r.text, 'oi ultron, tudo bem?');
+    assert.equal(r.text, 'oi Ultron, tudo bem?');
     assert.equal(cloud, 0);
 });
 
@@ -96,4 +96,43 @@ test('warmup local dispara ao entrar, sem bloquear', async () => {
     assert.equal(warmed, 1);
     assert.equal(listen.warmupStt('g-local', session, {
         env: {}, warmupLocal: async () => { warmed++; }, ...quiet }), null); // cooldown
+});
+
+test('cleanTranscript: alucinações e sem-conteúdo viram vazio', () => {
+    for (const raw of ['[música]', 'Merci.', 'Obrigado por assistir!',
+        'Legendas por Amara.org', '♪♪♪', 'hum...', 'e aí e aí e aí e aí',
+        '[risos]', 'Thanks for watching']) {
+        assert.equal(listen.cleanTranscript(raw), '', raw);
+    }
+    // Fala real curta não é filtrada.
+    assert.equal(listen.cleanTranscript('obrigado, Ultron'), 'obrigado, Ultron');
+    assert.equal(listen.cleanTranscript('sim, pode'), 'sim, pode');
+});
+
+test('cleanTranscript: nomes da casa corrigidos (fuzzy)', () => {
+    assert.equal(
+        listen.cleanTranscript('Utou, sai daquela hora. Depois a gente conversa'),
+        'Ultron, sai da call agora. Depois a gente conversa');
+    assert.equal(
+        listen.cleanTranscript('Eu e o MIMAS estamos na Catedal jogando terraria, e entrar na Calco a gente.'),
+        'Eu e o mimas estamos na Catedral jogando Terraria, e entrar na call a gente.');
+    assert.equal(listen.cleanTranscript('O Tôn sai da Cala agora'),
+        'Ultron sai da call agora');
+    assert.equal(listen.cleanTranscript('ioga e mimos chegaram'),
+        'Hyoga e mimas chegaram');
+    // Palavra comum parecida não é mutilada.
+    assert.equal(listen.cleanTranscript('a gente joga junto amanhã'),
+        'a gente joga junto amanhã');
+});
+
+test('alucinação local não gasta nuvem nem chama IA', async () => {
+    let cloud = 0;
+    const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
+        env: { NVIDIA_API_KEY: 'x', FISH_API_KEY: 'y' },
+        fetch: async () => { cloud++; throw new Error('não devia'); },
+        localTranscribe: async () => '[música] Merci',
+        ...quiet });
+    assert.equal(r.text, '');
+    assert.equal(r.filtered, true);
+    assert.equal(cloud, 0);
 });

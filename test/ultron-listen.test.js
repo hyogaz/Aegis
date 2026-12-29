@@ -104,14 +104,14 @@ test('STT Fish: endpoint, auth, model header, multipart pt-BR', async () => {
     assert.equal(cap.opts.headers.model, 'transcribe-2-pro');
     assert.equal(cap.opts.body.get('language'), 'pt-BR');
     assert.ok(cap.opts.body.get('audio'));
-    assert.equal(text, 'acordou, ultron?');
+    assert.equal(text, 'acordou, Ultron?');
 });
 
 test('STT NVIDIA: NVCF Parakeet multilíngue, multipart multi, auth', async () => {
     let cap = null;
     const fetchFn = async (url, opts) => {
         cap = { url, opts };
-        return { ok: true, status: 200, json: async () => ({ text: 'oi ultron' }) };
+        return { ok: true, status: 200, json: async () => ({ text: 'oi Ultron' }) };
     };
     const text = await listen.transcribeNvidia(listen.pcmToWav(Buffer.alloc(3200)), {
         env: { NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn });
@@ -120,7 +120,7 @@ test('STT NVIDIA: NVCF Parakeet multilíngue, multipart multi, auth', async () =
     assert.equal(cap.opts.headers.Authorization, 'Bearer nvapi-x');
     assert.equal(cap.opts.body.get('language'), 'multi');
     assert.ok(cap.opts.body.get('file'));
-    assert.equal(text, 'oi ultron');
+    assert.equal(text, 'oi Ultron');
 });
 
 test('STT: NVIDIA principal; erro loga corpo sem chave', async () => {
@@ -130,7 +130,7 @@ test('STT: NVIDIA principal; erro loga corpo sem chave', async () => {
         urls.push(url);
         if (url.includes('nvcf')) return { ok: false, status: 404,
             text: async () => 'function nvapi-segredo not found' };
-        return { ok: true, status: 200, json: async () => ({ text: 'oi ultron' }) };
+        return { ok: true, status: 200, json: async () => ({ text: 'oi Ultron' }) };
     };
     const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
         env: { ULTRON_STT_LOCAL: '0', FISH_API_KEY: 'a', NVIDIA_API_KEY: 'nvapi-segredo' }, fetch: fetchFn });
@@ -220,7 +220,7 @@ test('recuperação: erro de STT e de IA não matam a escuta', async () => {
     const deps = {
         transcribe: async () => (++n === 1
             ? { text: '', provider: null, errors: ['Fish ASR 403'] }
-            : { text: 'oi ultron', provider: 'nvidia' }),
+            : { text: 'oi Ultron', provider: 'nvidia' }),
         ask: async () => { if (n === 2) throw new Error('IA caiu'); return { ok: true, reply: 'Voltei.' }; }
     };
     let r = await utterance(HYOGA, 'x', session, deps);
@@ -299,14 +299,14 @@ test('STT NVCF: timeout (cold start) tem retry 1x e loga o tempo', async () => {
             err.name = 'TimeoutError';
             throw err;
         }
-        return { ok: true, status: 200, json: async () => ({ text: 'acordou, ultron' }) };
+        return { ok: true, status: 200, json: async () => ({ text: 'acordou, Ultron' }) };
     };
     const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
         env: { ULTRON_STT_LOCAL: '0', NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn, retryDelayMs: 0,
         log: (...a) => logs.push(a.join(' ')), logError: () => {} });
     assert.equal(calls, 2);
     assert.equal(r.provider, 'nvidia');
-    assert.equal(r.text, 'acordou, ultron');
+    assert.equal(r.text, 'acordou, Ultron');
     assert.equal(typeof r.durationMs, 'number');
     assert.match(logs.join('\n'), /retry 1x/);
     assert.match(logs.join('\n'), /transcrição nvidia em \d+ms/);
