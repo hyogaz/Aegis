@@ -94,3 +94,46 @@ test('TTS falha: avisa no texto, não quebra', async () => {
     assert.ok(msg.replies.some(r => String(r).includes('voz falhou')));
     v.leaveCall('g1', deps);
 });
+
+test('Fish Audio: endpoint, auth, model e reference_id', async () => {
+    let seen;
+    const stream = await v.synthesize('Acordei, criador.', {
+        env: { FISH_API_KEY: 'chave-teste', FISH_VOICE_ID: 'voz123' },
+        fetch: async (url, opts) => {
+            seen = { url, opts };
+            return { ok: true, status: 200, body: new ReadableStream({
+                start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.close(); }
+            }) };
+        }
+    });
+    assert.equal(seen.url, 'https://api.fish.audio/v1/tts');
+    assert.equal(seen.opts.headers.Authorization, 'Bearer chave-teste');
+    assert.ok(seen.opts.headers.model);
+    const body = JSON.parse(seen.opts.body);
+    assert.equal(body.reference_id, 'voz123');
+    assert.equal(body.text, 'Acordei, criador.');
+    assert.equal(body.format, 'mp3');
+    const chunks = [];
+    for await (const c of stream) chunks.push(c);
+    assert.deepEqual([...Buffer.concat(chunks)], [1, 2, 3]);
+});
+
+test('Fish falha: cai pro Edge sem quebrar', async () => {
+    let edgeCalled = false;
+    const out = await v.synthesize('oi', {
+        env: { FISH_API_KEY: 'x', FISH_VOICE_ID: 'y' },
+        fetch: async () => ({ ok: false, status: 402, body: null }),
+        edgeSynthesize: async () => { edgeCalled = true; return 'edge-stream'; }
+    });
+    assert.equal(out, 'edge-stream');
+    assert.equal(edgeCalled, true);
+});
+
+test('sem chave Fish: usa Edge direto', async () => {
+    const out = await v.synthesize('oi', {
+        env: {},
+        fetch: async () => { throw new Error('não devia chamar Fish'); },
+        edgeSynthesize: async () => 'edge-stream'
+    });
+    assert.equal(out, 'edge-stream');
+});
