@@ -133,7 +133,7 @@ test('STT: NVIDIA principal; erro loga corpo sem chave', async () => {
         return { ok: true, status: 200, json: async () => ({ text: 'oi ultron' }) };
     };
     const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
-        env: { FISH_API_KEY: 'a', NVIDIA_API_KEY: 'nvapi-segredo' }, fetch: fetchFn });
+        env: { ULTRON_STT_LOCAL: '0', FISH_API_KEY: 'a', NVIDIA_API_KEY: 'nvapi-segredo' }, fetch: fetchFn });
     assert.equal(r.provider, 'fish'); // NVIDIA caiu, Fish reserva
     assert.match(urls[0], /invocation\.api\.nvcf\.nvidia\.com/);
 });
@@ -146,7 +146,7 @@ test('STT: Fish 402 abre circuit breaker de 30min', async () => {
             return { ok: false, status: 402, text: async () => 'insufficient credit' }; }
         return { ok: false, status: 500, text: async () => 'boom' };
     };
-    const env = { FISH_API_KEY: 'a', NVIDIA_API_KEY: 'b' };
+    const env = { ULTRON_STT_LOCAL: '0', FISH_API_KEY: 'a', NVIDIA_API_KEY: 'b' };
     const wav = listen.pcmToWav(Buffer.alloc(3200));
     const r1 = await listen.transcribe(wav, { env, fetch: fetchFn, now: () => 1000 });
     assert.match(r1.errors.join(';'), /Fish ASR 402: insufficient credit/);
@@ -302,7 +302,7 @@ test('STT NVCF: timeout (cold start) tem retry 1x e loga o tempo', async () => {
         return { ok: true, status: 200, json: async () => ({ text: 'acordou, ultron' }) };
     };
     const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
-        env: { NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn, retryDelayMs: 0,
+        env: { ULTRON_STT_LOCAL: '0', NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn, retryDelayMs: 0,
         log: (...a) => logs.push(a.join(' ')), logError: () => {} });
     assert.equal(calls, 2);
     assert.equal(r.provider, 'nvidia');
@@ -338,7 +338,7 @@ test('warmup STT: dispara ao entrar na call sem bloquear a escuta', async () => 
     const session = { connection: { receiver }, textChannel: null };
     let release; let warmWav = null;
     const deps = { voice: { EndBehaviorType: { AfterSilence: 1 } }, ...quiet,
-        env: { NVIDIA_API_KEY: 'x' },
+        env: { ULTRON_STT_LOCAL: '0', NVIDIA_API_KEY: 'x' },
         warmupTranscribe: (wav) => { warmWav = wav;
             return new Promise(r => { release = r; }); } };
     // retorna já, com warmup ainda pendente e escuta assinada
@@ -359,11 +359,11 @@ test('warmup STT: falha não quebra nada, só loga', async () => {
     const logs = [];
     const session = {};
     const p = listen.warmupStt('g-warm-fail', session, {
-        env: { NVIDIA_API_KEY: 'x' },
+        env: { ULTRON_STT_LOCAL: '0', NVIDIA_API_KEY: 'x' },
         warmupTranscribe: async () => { throw new Error('NVCF 503'); },
         log: (...a) => logs.push(a.join(' ')), logError: () => {} });
     await p; // resolve mesmo falhando
     assert.match(logs.join('\n'), /warmup STT falhou em \d+ms: NVCF 503/);
     // sem chave NVIDIA nem dispara
-    assert.equal(listen.warmupStt('g-sem-chave', {}, { env: {}, ...quiet }), null);
+    assert.equal(listen.warmupStt('g-sem-chave', {}, { env: { ULTRON_STT_LOCAL: '0' }, ...quiet }), null);
 });
