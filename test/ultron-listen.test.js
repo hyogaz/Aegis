@@ -184,11 +184,11 @@ test('conversa: nome de quem falou no prompt e memória compartilhada dos dois',
     await utterance(HYOGA, 'mimas chegou?', {}, deps);
     await utterance(MIMAS, 'cheguei sim', {}, deps);
     // prompt da 2ª: quem acabou de falar é mimas, modo conversa falável
-    assert.match(bodies[1].messages[0].content, /Quem acabou de falar foi mimas/);
-    assert.match(bodies[1].messages[0].content, /CONVERSE/);
-    assert.match(bodies[1].messages[0].content, /Nunca repita, transcreva/);
+    assert.match(bodies[3].messages[0].content, /Quem acabou de falar foi mimas/);
+    assert.match(bodies[3].messages[0].content, /CONVERSE/);
+    assert.match(bodies[3].messages[0].content, /Nunca repita, transcreva/);
     // histórico compartilhado marca quem disse o quê
-    const hist = bodies[1].messages.map(m => m.content).join('\n');
+    const hist = bodies[3].messages.map(m => m.content).join('\n');
     assert.match(hist, /\[Hyoga falando na call\] mimas chegou\?/);
     assert.match(hist, /\[mimas falando na call\] cheguei sim/);
 });

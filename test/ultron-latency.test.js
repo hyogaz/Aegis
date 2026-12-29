@@ -45,18 +45,19 @@ test('latência IA voz: modelo rápido primeiro, max_tokens menor, chat intacto'
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env, fetch: fetchFn, skipRate: true });
     assert.equal(bodies[0].model, 'nvidia/nemotron-3.5-bolt-e4b');
-    assert.equal(bodies[0].max_tokens, 160);
+    assert.equal(bodies[0].max_tokens, 120);
+    assert.deepEqual(bodies.slice(0,3).map(b=>b.model), u.VOICE_MODEL_CHAIN.slice(0,3)); // corrida: 3 juntos
     assert.equal(bodies[0].temperature, 0.9);
     assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
     await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'chat1', text: 'oi' },
         { env, fetch: fetchFn, skipRate: true });
-    assert.equal(bodies[1].model, u.MODEL_CHAIN[0]); // chat não mudou
-    assert.equal(bodies[1].max_tokens, 1200);
-    assert.equal(bodies[1].chat_template_kwargs, undefined); // chat intacto
+    assert.equal(bodies[3].model, u.MODEL_CHAIN[0]); // chat não mudou
+    assert.equal(bodies[3].max_tokens, 1200);
+    assert.equal(bodies[3].chat_template_kwargs, undefined); // chat intacto
     assert.deepEqual(u.voiceModelChain({ NVIDIA_VOICE_MODEL: 'custom/x' })[0], 'custom/x');
 });
 
-test('latência IA voz: timeout do rápido cai pro próximo modelo', async () => {
+test('corrida voz: erro do rápido não trava, outro vence', async () => {
     const models = [];
     const fetchFn = async (url, opts) => {
         models.push(JSON.parse(opts.body).model);
@@ -70,7 +71,8 @@ test('latência IA voz: timeout do rápido cai pro próximo modelo', async () =>
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true });
     assert.equal(r.ok, true);
-    assert.deepEqual(models, [u.VOICE_MODEL_CHAIN[0], u.VOICE_MODEL_CHAIN[1]]);
+    assert.deepEqual(models, u.VOICE_MODEL_CHAIN.slice(0,3));
+    assert.equal(r.model, u.VOICE_MODEL_CHAIN[1]);
 });
 
 test('streaming: frases emitidas enquanto gera, sem esperar o fim', async () => {
@@ -177,8 +179,8 @@ test('speak: prefetch sintetiza a próxima frase enquanto a atual toca', async (
 });
 
 test('voz: thinking off em todos modelos que suportam, ordem bolt>glm', async () => {
-    assert.equal(u.VOICE_TIMEOUT_MS, 8000);
-    assert.equal(u.VOICE_MAX_TOKENS, 160);
+    assert.equal(u.VOICE_TIMEOUT_MS, 10000); // teto total
+    assert.equal(u.VOICE_MAX_TOKENS, 120);
     assert.deepEqual(u.VOICE_MODEL_CHAIN.slice(0, 2),
         ['nvidia/nemotron-3.5-bolt-e4b', 'z-ai/glm-5.3-flash']);
     const bodies = [];
@@ -191,7 +193,7 @@ test('voz: thinking off em todos modelos que suportam, ordem bolt>glm', async ()
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true });
     assert.deepEqual(bodies.map(b => b.model), u.VOICE_MODEL_CHAIN);
     for (const b of bodies) {
-        assert.equal(b.max_tokens, 160);
+        assert.equal(b.max_tokens, 120);
         if (/glm|nemotron/.test(b.model)) {
             assert.equal(b.chat_template_kwargs.enable_thinking, false, b.model);
         } else {
@@ -231,7 +233,7 @@ test('voz: raciocínio vazado nunca é falado (content e reasoning_content)', as
         mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetch2, skipRate: true });
     assert.equal(r2.reply, 'Pronto, voltei.');
-    assert.equal(calls, 2);
+    assert.equal(calls, 3); // corrida: os 3 dispararam, vazio não vence
     // think block + sanitize direto
     assert.equal(u.sanitizeVoiceText('<think>plan in english</think>Oi, mimas.'),
         'Oi, mimas.');
@@ -255,7 +257,7 @@ test('voz: streaming descarta frase de raciocínio e fala só a resposta', async
     assert.equal(r.reply, 'Tô bem, Hyoga. E tu?');
 });
 
-test('voz: timeout de 8s por modelo cai pro próximo (sinal aborta)', async () => {
+test('corrida voz: modelo pendurado não trava os outros (sinal aborta)', async () => {
     const models = [];
     const fetchFn = (url, opts) => new Promise((resolve, reject) => {
         const body = JSON.parse(opts.body);
@@ -274,5 +276,100 @@ test('voz: timeout de 8s por modelo cai pro próximo (sinal aborta)', async () =
         { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true, timeoutMs: 30 });
     assert.equal(r.ok, true);
     assert.equal(r.reply, 'Cheguei.');
-    assert.deepEqual(models, [u.VOICE_MODEL_CHAIN[0], u.VOICE_MODEL_CHAIN[1]]);
+    assert.deepEqual(models, u.VOICE_MODEL_CHAIN.slice(0,3));
+    assert.equal(r.model, u.VOICE_MODEL_CHAIN[1]);
+});
+
+test('corrida voz: 3 disparam juntos, 1ª frase limpa vence, perdedores abortados sem falar', async () => {
+    const started = []; const signals = {}; const logs = [];
+    const delays = { 'nvidia/nemotron-3.5-bolt-e4b': 90,
+        'z-ai/glm-5.3-flash': 60, 'google/gemma-3-12b-it': 10 };
+    const fetchFn = (url, opts) => new Promise((resolve, reject) => {
+        const body = JSON.parse(opts.body);
+        started.push(body.model); signals[body.model] = opts.signal;
+        assert.equal(body.stream, true);
+        assert.equal(body.max_tokens, 120);
+        const t = setTimeout(() => resolve({ ok: true, status: 200, body: (async function* () {
+            yield `data: {"choices":[{"delta":{"content":"Resposta do ${body.model}. "}}]}\n\n`;
+            yield 'data: {"choices":[{"delta":{"content":"Segunda frase."}}]}\n\n';
+            yield 'data: [DONE]\n\n';
+        })() }), delays[body.model]);
+        opts.signal.addEventListener('abort', () => {
+            clearTimeout(t);
+            const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+        });
+    });
+    const sentences = [];
+    const t0 = Date.now();
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:race1',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true,
+          onSentence: s => sentences.push(s), log: (...a) => logs.push(a.join(' ')) });
+    assert.deepEqual(started, u.VOICE_MODEL_CHAIN.slice(0, 3)); // juntos, sem fila
+    assert.equal(r.ok, true);
+    assert.equal(r.model, 'google/gemma-3-12b-it'); // mais rápido vence, não o 1º da fila
+    assert.ok(Date.now() - t0 < 60, 'não esperou bolt/glm');
+    assert.deepEqual(sentences,
+        ['Resposta do google/gemma-3-12b-it.', 'Segunda frase.']); // sem duplicar
+    assert.equal(signals['nvidia/nemotron-3.5-bolt-e4b'].aborted, true);
+    assert.equal(signals['z-ai/glm-5.3-flash'].aborted, true);
+    assert.equal(signals['google/gemma-3-12b-it'].aborted, false);
+    assert.match(logs.join('\n'), /vencedor google\/gemma-3-12b-it em \d+ms/);
+    assert.equal(typeof r.raceMs, 'number');
+});
+
+test('corrida voz: frase de raciocínio não vence; limpa de outro modelo vence', async () => {
+    const fetchFn = async (url, opts) => {
+        const model = JSON.parse(opts.body).model;
+        const content = model.includes('bolt')
+            ? 'Identify Key Elements of the request. '
+            : 'Fala, Hyoga. ';
+        return { ok: true, status: 200, body: (async function* () {
+            yield `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+            await sleep(model.includes('bolt') ? 0 : 20);
+            yield `data: ${JSON.stringify({ choices: [{ delta: { content: 'Tô aqui.' } }] })}\n\n`;
+            yield 'data: [DONE]\n\n';
+        })() };
+    };
+    const sentences = [];
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:race2',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true,
+          onSentence: s => sentences.push(s), log: () => {} });
+    assert.equal(r.ok, true);
+    assert.notEqual(r.model, 'nvidia/nemotron-3.5-bolt-e4b');
+    assert.deepEqual(sentences, ['Fala, Hyoga.', 'Tô aqui.']);
+});
+
+test('corrida voz: os 3 caem, reserva lightning entra; teto total aborta todos', async () => {
+    const models = [];
+    const fetchFn = async (url, opts) => {
+        const model = JSON.parse(opts.body).model; models.push(model);
+        if (!model.includes('lightning')) return { ok: false, status: 503, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({
+            choices: [{ message: { content: 'Reserva chegou.' } }] }) };
+    };
+    const r = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:race3',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn, skipRate: true, log: () => {} });
+    assert.equal(r.reply, 'Reserva chegou.');
+    assert.deepEqual(models, u.VOICE_MODEL_CHAIN);
+
+    const signals = [];
+    const hang = (url, opts) => new Promise((resolve, reject) => {
+        signals.push(opts.signal);
+        opts.signal.addEventListener('abort', () => {
+            const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+        });
+    });
+    const t0 = Date.now();
+    const r2 = await u.askUltron({ userId: HYOGA, username: 'Hyoga', channelId: 'voz:race4',
+        mode: 'voice', speakerName: 'Hyoga', text: 'oi' },
+        { env: { NVIDIA_API_KEY: 'x' }, fetch: hang, skipRate: true,
+          timeoutMs: 50, log: () => {} });
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /timeout/);
+    assert.ok(Date.now() - t0 < 500, 'teto total respeitado');
+    assert.equal(signals.length, 3);
+    assert.ok(signals.every(s => s.aborted));
 });
