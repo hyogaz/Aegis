@@ -14,34 +14,33 @@ const CREATORS = new Map([
 ]);
 
 // meta/llama-3.3-70b-instruct foi aposentado na NIM (410 Gone, confirmado
-// ao vivo em 2026-12-29). Cadeia verificada no catálogo ativo/free em
-// 2026-12-29: se um modelo cair (410/404), tenta o próximo sozinho.
+// ao vivo em 2026-12-29) e google/gemma-3-12b-it retorna 404 sempre
+// (probe 2026-12-29) — fora das duas cadeias. Se um modelo cair
+// (410/404), tenta o próximo sozinho.
 const MODEL_CHAIN = [
     'nvidia/nemotron-3.5-lightning-30b-a3b',
     'z-ai/glm-5.3-flash',
-    'nvidia/nemotron-3.5-bolt-e4b',
-    'google/gemma-3-12b-it'
+    'nvidia/nemotron-3.5-bolt-e4b'
 ];
 const DEFAULT_MODEL = MODEL_CHAIN[0];
 
-// Voz é conversa ao vivo: Bolt e4b primeiro (pequeno/rápido, thinking
-// DESLIGADO — ao vivo o GLM pensando demorou 32s e vazou raciocínio
-// em inglês na fala). GLM só com thinking off, depois Gemma (sem
-// reasoning) e Lightning grande como última reserva.
-// Chat mantém a cadeia atual. NVIDIA_VOICE_MODEL força outro.
+// Voz é conversa ao vivo: corrida só com os três rápidos e estáveis do
+// probe de 2026-12-29 — lightning ~2,5s, nano-omni ~2,8s, super-vl
+// ~3,1s, todos com thinking DESLIGADO. Fora da voz: gemma (404
+// sempre), glm-5.3-flash (instável, ~131s no probe) e bolt (instável).
+// NVIDIA_VOICE_MODEL força outro (entra na frente da corrida).
 const VOICE_MODEL_CHAIN = [
-    'nvidia/nemotron-3.5-bolt-e4b',
-    'z-ai/glm-5.3-flash',
-    'google/gemma-3-12b-it',
-    'nvidia/nemotron-3.5-lightning-30b-a3b'
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    'nvidia/nemotron-3.5-super-vl-120b-a12b'
 ];
 const VOICE_MAX_TOKENS = 120;   // 1-3 frases faláveis, não ensaio
-const VOICE_TIMEOUT_MS = 10000; // teto TOTAL da voz (corrida + reserva)
-const VOICE_RACE_SIZE = 3;      // bolt + glm(thinking off) + gemma em paralelo
+const VOICE_TIMEOUT_MS = 10000; // teto TOTAL da voz (corrida inteira)
+const VOICE_RACE_SIZE = 3;      // os três Nemotron rápidos em paralelo
 
 // Desliga o thinking onde a NIM suporta (doc NVIDIA: GLM e Nemotron,
-// incl. Bolt cujo padrão é enable_thinking=true). Gemma não tem
-// thinking nem aceita o kwarg — omitir pra não tomar 400.
+// incl. os três da corrida de voz). Modelo sem thinking não aceita o
+// kwarg — omitir pra não tomar 400.
 function thinkingOffKwargs(model) {
     const m = String(model || '').toLowerCase();
     if (m.includes('glm')) {
@@ -301,11 +300,11 @@ function extractReply(data) {
     return { content, reasoning: cleanReasoning(msg.reasoning_content || msg.reasoning) };
 }
 
-// Corrida de modelos da voz: bolt + glm (thinking off) + gemma disparam
-// JUNTOS; a primeira frase limpa (streaming) ou resposta limpa completa
-// (sem streaming) declara o vencedor e aborta os outros na hora —
-// perdedor nunca fala, então não duplica. Reserva (lightning) só entra
-// se os três caírem. Teto total VOICE_TIMEOUT_MS, contando tudo.
+// Corrida de modelos da voz: lightning + nano-omni + super-vl (todos
+// thinking off) disparam JUNTOS; a primeira frase limpa (streaming) ou
+// resposta limpa completa (sem streaming) declara o vencedor e aborta
+// os outros na hora — perdedor nunca fala, então não duplica. Sem
+// reserva: os três são a corrida inteira. Teto total VOICE_TIMEOUT_MS.
 async function askVoiceRace(ctx, deps = {}) {
     const { env, fetchFn, messages, turns, storedText, memoryKey,
         channelId, userId, chain } = ctx;
