@@ -8,7 +8,9 @@
 // IA (com o nome de quem falou) -> resposta falada via Fish/Edge
 // (ultron-voice.speak) + texto no último canal de texto, se houver.
 //
-// STT principal: NVIDIA Parakeet 1.1B RNNT Multilingual (pt-BR)
+// STT principal: LOCAL offline (ultron-stt-local: sherpa-onnx +
+// Whisper tiny int8) — hospedado morreu ao vivo (NVCF 504, Fish
+// 402). Reserva: NVIDIA Parakeet 1.1B RNNT Multilingual (pt-BR)
 // hospedado no NVCF — NÃO é integrate.api.nvidia.com (esse é só LLM,
 // /audio/transcriptions lá dá 404). Endpoint HTTP oficial:
 // https://<function-id>.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions
@@ -202,6 +204,15 @@ async function transcribe(wav, deps = {}) {
             throw err;
         }
     };
+    if (env.ULTRON_STT_LOCAL !== '0') {
+        try {
+            const local = deps.localTranscribe ||
+                ((w, d) => require('./ultron-stt-local').transcribeLocal(w, d));
+            const text = await timed('local', () => local(wav, deps));
+            if (text.text) return text;
+            errors.push('STT local vazio');
+        } catch (err) { errors.push(err.message); }
+    }
     if (env.NVIDIA_API_KEY) {
         try { return await timed('nvidia', () => transcribeNvidia(wav, deps)); }
         catch (err) { errors.push(err.message); }
@@ -227,6 +238,19 @@ async function transcribe(wav, deps = {}) {
 // sessão pra reentrada rápida não disparar de novo.
 function warmupStt(guildId, session, deps = {}) {
     const env = deps.env || process.env;
+    if (env.ULTRON_STT_LOCAL !== '0' && !deps.warmupTranscribe) {
+        // Warmup local: baixa modelo (1a vez) + carrega recognizer.
+        const nowL = deps.now ? deps.now() : Date.now();
+        if (session?.sttWarmupPromise) return session.sttWarmupPromise;
+        if (session?.sttWarmupAt && nowL - session.sttWarmupAt < STT_WARMUP_COOLDOWN_MS) return null;
+        if (session) session.sttWarmupAt = nowL;
+        const warm = deps.warmupLocal ||
+            ((d) => require('./ultron-stt-local').warmupLocal(d));
+        const p = Promise.resolve().then(() => warm(deps))
+            .finally(() => { if (session) session.sttWarmupPromise = null; });
+        if (session) session.sttWarmupPromise = p;
+        return p;
+    }
     if (!env.NVIDIA_API_KEY && !deps.warmupTranscribe) return null;
     const now = deps.now ? deps.now() : Date.now();
     if (session) {
@@ -262,7 +286,8 @@ function normalize(text) {
 function voiceCommand(text) {
     const t = ` ${normalize(text)} `;
     if (/\b(pode falar|volta a falar|volte a falar|pode voltar a falar)\b/.test(t)) return 'resume';
-    if (/\b(sai|sair|desconecta|some)\b.*\b(call|voz|canal)\b/.test(t)) return 'leave';
+    if (/\b(sai|sair|desconecta|some)\b.*\b(call|cala|calco|daquela|voz|canal)\b/.test(t)) return 'leave';
+    if (/\b(sai|sair)\b.*\bdaqui\b/.test(t)) return 'leave';
     if (/\b(cala a boca|para de falar|pare de falar|para ai|chega de falar)\b/.test(t)) return 'stop';
     if (/\b(fica quieto|fique quieto|fica em silencio|silencio|quieto)\b/.test(t)) return 'quiet';
     return null;
