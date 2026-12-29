@@ -42,7 +42,7 @@ test('sem chave: erro honesto, sem chamar a API', async () => {
         { env: {}, fetch: async () => { called = true; } }
     );
     assert.equal(r.ok, false);
-    assert.match(r.error, /IA não configurada/);
+    assert.match(r.error, /núcleo ainda não foi ligado/);
     assert.equal(called, false);
 });
 
@@ -97,7 +97,7 @@ test('rate limit por usuário', async () => {
         last = await u.askUltron({ userId: 'spam', channelId: 'c', text: 'oi' }, { env, fetch });
     }
     assert.equal(last.ok, false);
-    assert.match(last.error, /fala demais/);
+    assert.match(last.error, /muita mensagem de uma vez/);
 });
 
 test('loading: gira frames no geral e troca pela confirmação, uma vez', async () => {

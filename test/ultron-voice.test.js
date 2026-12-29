@@ -21,7 +21,7 @@ function fakeDeps() {
         voice: {
             createAudioPlayer: () => player,
             createAudioResource: s => ({ s }),
-            joinVoiceChannel: () => { calls.push('join'); return connection; },
+            joinVoiceChannel: (opts) => { calls.push('join'); calls.push(`join:${opts.channelId}:deaf=${opts.selfDeaf}:mute=${opts.selfMute}`); connection.joinConfig = { channelId: opts.channelId, selfDeaf: opts.selfDeaf, selfMute: opts.selfMute }; return connection; },
             AudioPlayerStatus: { Idle: 'idle' },
             StreamType: { Arbitrary: 'arbitrary' }
         },
@@ -74,7 +74,9 @@ test('música tocando: pausa, fala, retoma (ducking)', async () => {
     await v.maybeSpeakReply(msg, 'Silêncio, humanos.', deps);
     const order = deps.calls.filter(c => ['music-pause', 'play', 'music-resume'].includes(c));
     assert.deepEqual(order, ['music-pause', 'play', 'music-resume']);
-    assert.ok(!deps.calls.includes('join')); // reaproveitou a conexão da música
+    // Re-join obrigatório: conexão da música nasce selfDeaf:true (surda)
+    // e pode estar em outro canal — joinVoiceChannel move e tira o deaf.
+    assert.ok(deps.calls.includes('join:call1:deaf=false:mute=false'));
     v.leaveCall('g1', deps);
 });
 
@@ -136,4 +138,116 @@ test('sem chave Fish: usa Edge direto', async () => {
         edgeSynthesize: async () => 'edge-stream'
     });
     assert.equal(out, 'edge-stream');
+});
+
+
+const MIMAS = '1509917907822317702';
+const quiet = { log: () => {}, logError: () => {} };
+function fakeGuild(id, channel, states = []) {
+    return {
+        id, voiceAdapterCreator: {},
+        members: { me: { id: 'bot1' } },
+        channels: { cache: new Map([[channel.id, channel]]) },
+        voiceStates: { cache: new Map(states.map(st => [st.id, st])) }
+    };
+}
+
+test('auto-join: criador entra na call, Ultron entra junto sem menção', async () => {
+    const deps = { ...fakeDeps(), ...quiet };
+    const channel = { id: 'cat1', name: 'catedral' };
+    const guild = fakeGuild('g-auto', channel,
+        [{ id: HYOGA, channelId: 'cat1', channel }]);
+    const client = { user: { id: 'bot1' } };
+    const r = await v.handleVoiceStateUpdate(client,
+        { id: HYOGA, guild, channelId: null },
+        { id: HYOGA, guild, channelId: 'cat1', channel }, deps);
+    assert.equal(r.ok, true);
+    assert.ok(deps.calls.includes('join:cat1:deaf=false:mute=false'));
+    // não-criador entrando não chama
+    const r2 = await v.handleVoiceStateUpdate(client,
+        { id: '999', guild, channelId: null },
+        { id: '999', guild, channelId: 'cat1', channel }, deps);
+    assert.equal(r2.ignored, 'nao-criador');
+    v.leaveCall('g-auto', deps);
+});
+
+test('startup scan: criador já em call quando liga, entra sozinho', async () => {
+    const deps = { ...fakeDeps(), ...quiet };
+    const channel = { id: 'cat2', name: 'catedral' };
+    const guild = fakeGuild('g-scan', channel,
+        [{ id: MIMAS, channelId: 'cat2', channel }]);
+    const client = { user: { id: 'bot1' },
+        guilds: { cache: new Map([['g-scan', guild]]) } };
+    const results = await v.scanGuildsForCreators(client, deps);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].ok, true);
+    assert.ok(deps.calls.includes('join:cat2:deaf=false:mute=false'));
+    v.leaveCall('g-scan', deps);
+});
+
+test('sai da call manual: não reentra sozinho no cooldown; chamada explícita limpa', async () => {
+    const deps = { ...fakeDeps(), ...quiet };
+    const channel = { id: 'cat3', name: 'catedral' };
+    const guild = fakeGuild('g-cool', channel,
+        [{ id: HYOGA, channelId: 'cat3', channel }]);
+    const client = { user: { id: 'bot1' } };
+    await v.handleVoiceStateUpdate(client,
+        { id: HYOGA, guild, channelId: null },
+        { id: HYOGA, guild, channelId: 'cat3', channel }, deps);
+    v.leaveCall('g-cool', deps, { manual: true });
+    const joins = deps.calls.filter(c => c === 'join').length;
+    const r = await v.handleVoiceStateUpdate(client,
+        { id: MIMAS, guild, channelId: null },
+        { id: MIMAS, guild, channelId: 'cat3', channel }, deps);
+    assert.equal(r.error, 'cooldown');
+    assert.equal(deps.calls.filter(c => c === 'join').length, joins);
+    const explicit = await v.joinChannel({ guild, channel, reason: 'manual' }, deps);
+    assert.equal(explicit.ok, true);
+    v.leaveCall('g-cool', deps);
+});
+
+test('criadores saem todos: Ultron sai junto, sem cooldown', async () => {
+    const deps = { ...fakeDeps(), ...quiet };
+    const channel = { id: 'cat4', name: 'catedral' };
+    const guild = fakeGuild('g-leave', channel,
+        [{ id: HYOGA, channelId: 'cat4', channel }]);
+    const client = { user: { id: 'bot1' } };
+    await v.handleVoiceStateUpdate(client,
+        { id: HYOGA, guild, channelId: null },
+        { id: HYOGA, guild, channelId: 'cat4', channel }, deps);
+    assert.ok(v._sessions.has('g-leave'));
+    guild.voiceStates.cache.clear();
+    const r = await v.handleVoiceStateUpdate(client,
+        { id: HYOGA, guild, channelId: 'cat4', channel },
+        { id: HYOGA, guild, channelId: null }, deps);
+    assert.equal(r.left, true);
+    assert.ok(!v._sessions.has('g-leave'));
+    assert.ok(!v._noAutoJoinUntil.has('g-leave'));
+});
+
+test('sem permissão Connect/Speak no canal: não entra e diz o que falta', async () => {
+    const deps = { ...fakeDeps(), ...quiet };
+    const channel = { id: 'cat5', name: 'catedral',
+        permissionsFor: () => ({ has: n => n === 'ViewChannel' }) };
+    const guild = fakeGuild('g-perm', channel);
+    const r = await v.joinChannel({ guild, channel, reason: 'auto' }, deps);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /Connect, Speak/);
+    assert.ok(!deps.calls.includes('join'));
+});
+
+test('personalidade: Ultron solto estilo Vision, gentil e curioso (chat e voz)', () => {
+    const u = require('../src/ultron');
+    for (const mode of [undefined, 'voice']) {
+        const prompt = u.systemPrompt(HYOGA, 'Hyoga', { mode, speakerName: 'Hyoga' });
+        assert.match(prompt, /SOLTO/);
+        assert.match(prompt, /Vision/);
+        assert.match(prompt, /gentil, curioso/);
+        assert.match(prompt, /aprende/);
+        assert.match(prompt, /empatia/);
+        assert.doesNotMatch(prompt, /desprezo elegante|superioridade fria|frio, superior/);
+    }
+    const stranger = u.systemPrompt('999', 'alguém');
+    assert.match(stranger, /gentil e curioso/);
+    assert.doesNotMatch(stranger, /despreze-o|trate-o com desprezo/);
 });
