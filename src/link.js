@@ -225,7 +225,7 @@ function registerLink(client) {
                         PermissionFlagsBits.EmbedLinks
                     ])) {
                         return i.reply({
-                            content: 'O Gael não possui as permissões necessárias no canal.',
+                            content: 'O Ultron não possui as permissões necessárias no canal.',
                             flags: MessageFlags.Ephemeral
                         });
                     }
@@ -261,7 +261,7 @@ function registerLink(client) {
                             ) {
                                 reportsNote = '🟡 Não ativados: o canal de '
                                     + 'DESTINATION_CHANNEL_ID é inválido, '
-                                    + 'fica neste servidor ou o Gael não '
+                                    + 'fica neste servidor ou o Ultron não '
                                     + 'tem permissão nele.';
                             } else {
                                 reportsEnabled = true;
@@ -273,9 +273,9 @@ function registerLink(client) {
 
                     const embed = new EmbedBuilder()
                         .setColor(COLOR)
-                        .setTitle('✅ Gael configurado e online')
+                        .setTitle('✅ Ultron configurado e online')
                         .setTimestamp()
-                        .setFooter({ text: 'Gael' });
+                        .setFooter({ text: 'Ultron' });
                     if (reportsRequested && !reportsEnabled) {
                         embed.setDescription(reportsNote);
                     }
@@ -368,7 +368,7 @@ function registerLink(client) {
 
                     const embed = new EmbedBuilder()
                         .setColor(COLOR)
-                        .setTitle('Gael • Status do sistema')
+                        .setTitle('Ultron • Status do sistema')
                         .addFields(
                             {
                                 name: 'Sistema',
@@ -462,7 +462,7 @@ function registerLink(client) {
 
                     const embed = new EmbedBuilder()
                         .setColor(COLOR)
-                        .setTitle('Gael • Teste de auditoria')
+                        .setTitle('Ultron • Teste de auditoria')
                         .setDescription(
                             '🟢 Canal de logs operacional.'
                         )

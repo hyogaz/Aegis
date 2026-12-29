@@ -30,6 +30,9 @@ const {
 } = require('./link');
 
 const {
+        registerUltron,    renameInGuilds,    setUltronPresence,    announceUpdate} = require('./ultron');
+
+const {
     startAutomatic,
     stopAutomatic
 } = require('./automatic');
@@ -67,6 +70,7 @@ registerVoice(client);
 registerCommands(client);
 require('./music').registerMusic(client);
 registerLink(client);
+registerUltron(client);
 registerAudit(client);
 require('./roles').registerRoles(client);
 
@@ -91,23 +95,19 @@ async function setupGuild(guild) {
 
 client.once('clientReady', async () => {
     console.log('\n==========================');
-    console.log('      GAEL ONLINE');
+    console.log('      ULTRON ONLINE');
     console.log('==========================');
     console.log(`Conectado: ${client.user.tag}`);
     console.log(`Servidores: ${client.guilds.cache.size}`);
 
-    client.user.setPresence({
-        activities: [{
-            name: 'Trabalhando',
-            type: ActivityType.Custom,
-            state: '🛠️ Trabalhando • /painel'
-        }],
-        status: 'online'
-    });
+    setUltronPresence(client, ActivityType);
 
     for (const guild of client.guilds.cache.values()) {
         await setupGuild(guild);
     }
+
+    await renameInGuilds(client);
+    await announceUpdate(client);
 
     const invite = client.generateInvite({
         scopes: [
@@ -137,7 +137,7 @@ client.once('clientReady', async () => {
         startRetentionJob();
     }
 
-    console.log('[OK] Gael operacional.');
+    console.log('[OK] Ultron operacional.');
 });
 
 client.on('guildCreate', async guild => {
@@ -175,7 +175,7 @@ async function shutdown() {
     } finally {
         await client.destroy();
 
-        console.log('[OK] Gael desligado.');
+        console.log('[OK] Ultron desligado.');
         process.exit(0);
     }
 }

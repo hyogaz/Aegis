@@ -84,7 +84,7 @@ async function sendReports(client) {
 
                 const embed = new EmbedBuilder()
                     .setColor('#7954C4')
-                    .setTitle('Gael • Relatório de atividade')
+                    .setTitle('Ultron • Relatório de atividade')
                     .setDescription(
                         'Estatísticas agregadas de participação voluntária.'
                     )
@@ -111,7 +111,7 @@ async function sendReports(client) {
                     )
                     .setTimestamp()
                     .setFooter({
-                        text: 'Gael • Central de relatórios'
+                        text: 'Ultron • Central de relatórios'
                     });
 
                 await channel.send({

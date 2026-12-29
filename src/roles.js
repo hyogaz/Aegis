@@ -1,7 +1,7 @@
 const db = require('./database');
 
 // Salvar e devolver cargos de salabim e mimas no Ꝭĝatum: se um dos
-// dois sair e voltar, o Gael devolve os cargos antigos sozinho.
+// dois sair e voltar, o Ultron devolve os cargos antigos sozinho.
 // Salabim era adm, Top 3 e fidelis — esses são garantidos pelo nome
 // mesmo sem snapshot anterior. Como 2º do rank de voz, ele fica com
 // Emblemático + Top 3 (cumulativo).
@@ -114,18 +114,18 @@ function logUnassignable(label, candidates, me) {
         const reason = role.managed
             ? 'é cargo gerenciado/integração'
             : `está na posição ${role.position}, na mesma altura ou `
-                + `acima do topo do Gael (posição `
+                + `acima do topo do Ultron (posição `
                 + `${me.roles.highest.position}, cargo `
                 + `"${me.roles.highest.name}")`;
         console.error('[CARGOS] não devolvi', label + ': cargo',
             `"${role.name}"`, reason,
-            '— hierarquia do Discord impede o Gael de atribuir.');
+            '— hierarquia do Discord impede o Ultron de atribuir.');
     }
 }
 
 // Procura um cargo pelo nome (busca ampla, normalizada). Se não
 // existir e createSpec for dado, cria. Se existir mas estiver
-// acima/igual ao topo do Gael, loga nome e posições e devolve null
+// acima/igual ao topo do Ultron, loga nome e posições e devolve null
 // (sem fingir sucesso e sem criar duplicado).
 async function ensureNamedRole(guild, me, {
     label, patterns, createSpec = null, logPrefix = '[CARGOS]'
@@ -142,7 +142,7 @@ async function ensureNamedRole(guild, me, {
                 for (const item of candidates) {
                     console.error(logPrefix, 'cargo', `"${item.name}"`,
                         'posição', item.position,
-                        'não atribuível pelo Gael (topo posição',
+                        'não atribuível pelo Ultron (topo posição',
                         me.roles.highest.position + ')');
                 }
             }
@@ -160,7 +160,7 @@ async function ensureNamedRole(guild, me, {
                 hoist: false,
                 mentionable: false,
                 reason: createSpec.reason
-                    || 'Cargo criado pelo Gael'
+                    || 'Cargo criado pelo Ultron'
             });
             console.log(logPrefix, 'cargo criado:', created.name,
                 '(posição', created.position + ')');
@@ -190,7 +190,7 @@ const SALABIM_ROLES = [
         createSpec: {
             name: 'fidelis',
             color: 0xC0A062,
-            reason: 'Cargo fidelis do salabim, recriado pelo Gael'
+            reason: 'Cargo fidelis do salabim, recriado pelo Ultron'
         }
     },
     {
@@ -240,7 +240,7 @@ async function restore(rawMember) {
             const role = await ensureNamedRole(guild, me, spec);
             if (role) wanted.set(role.id, role);
         }
-        console.log('[CARGOS] salabim: topo do Gael posição',
+        console.log('[CARGOS] salabim: topo do Ultron posição',
             me.roles.highest.position,
             `("${me.roles.highest.name}")`,
             '| cargos atuais:', [...member.roles.cache.values()]
@@ -256,7 +256,7 @@ async function restore(rawMember) {
         }
         try {
             await member.roles.add(role,
-                'Gael devolvendo os cargos antigos');
+                'Ultron devolvendo os cargos antigos');
             returned += 1;
             console.log('[CARGOS] devolvido:', role.name, 'para',
                 member.user?.username ?? member.id);

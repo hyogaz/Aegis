@@ -155,9 +155,9 @@ async function renderRankCard({
         ? `${displayName.slice(0, 17)}…` : displayName;
     ctx.fillText(name, tx, 104);
 
-    // Selo Gael.
+    // Selo Ultron.
     ctx.font = 'bold 24px sans-serif';
-    const badge = 'GAEL RANKED';
+    const badge = 'ULTRON RANKED';
     const bw = ctx.measureText(badge).width + 36;
     roundRect(ctx, W - 56 - bw, 56, bw, 42, 21);
     ctx.fillStyle = 'rgba(0,0,0,0.45)';

@@ -16,11 +16,11 @@ const { ensureNamedRole, normalize } = require('./roles');
 const commands = [
     new SlashCommandBuilder()
         .setName('hub')
-        .setDescription('Abrir o Gael Hub Music na call'),
+        .setDescription('Abrir o Ultron Hub Music na call'),
 
     new SlashCommandBuilder()
         .setName('painel')
-        .setDescription('Abrir o Gael Hub Music na call'),
+        .setDescription('Abrir o Ultron Hub Music na call'),
 
     new SlashCommandBuilder()
         .setName('tocar')
@@ -59,7 +59,7 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName('ping')
-        .setDescription('Ver latência do Gael'),
+        .setDescription('Ver latência do Ultron'),
 
     new SlashCommandBuilder()
         .setName('rank')
@@ -188,10 +188,10 @@ async function rankEmbed(client, guildId) {
     ].filter(Boolean).join('\n');
     const embed = new EmbedBuilder()
         .setColor('#E84393')
-        .setTitle('● Gael Ranked — voz')
+        .setTitle('● Ultron Ranked — voz')
         .setDescription(lines.join('\n') || 'Ainda não há estatísticas.')
         .setTimestamp()
-        .setFooter({ text: 'Gael • atualiza sozinho a cada minuto' });
+        .setFooter({ text: 'Ultron • atualiza sozinho a cada minuto' });
     if (summary) {
         embed.addFields({ name: 'Cargos', value: summary });
     }
@@ -213,7 +213,7 @@ const RANK_ROLES = [
 // existirem e mantém os cargos cumulativos da posição atual
 // (1º Champion+Emblemático+Top 3, 2º Emblemático+Top 3, 3º Top 3,
 // 4º-10º Veteran). Precisa da permissão
-// Gerenciar cargos e do cargo do Gael acima deles na hierarquia.
+// Gerenciar cargos e do cargo do Ultron acima deles na hierarquia.
 async function syncRankRoles(client, guildId) {
     const guild = client?.guilds?.cache?.get(guildId);
     if (!guild) return;
@@ -238,7 +238,7 @@ async function syncRankRoles(client, guildId) {
             createSpec: {
                 name: spec.name,
                 color: spec.color,
-                reason: 'Cargo de rank de call do Gael'
+                reason: 'Cargo de rank de call do Ultron'
             },
             logPrefix: '[RANK]'
         });
@@ -262,7 +262,7 @@ async function syncRankRoles(client, guildId) {
             if (tiers.includes(spec.tier) && !has) {
                 try {
                     await member.roles.add(role,
-                        'Rank de call do Gael');
+                        'Rank de call do Ultron');
                     console.log('[RANK] atribuído:', spec.name, 'para',
                         member.user?.username ?? userId);
                 } catch (error) {
@@ -273,7 +273,7 @@ async function syncRankRoles(client, guildId) {
             } else if (!tiers.includes(spec.tier) && has) {
                 try {
                     await member.roles.remove(role,
-                        'Rank de call do Gael');
+                        'Rank de call do Ultron');
                     console.log('[RANK] removido:', spec.name, 'de',
                         member.user?.username ?? userId);
                 } catch (error) {
@@ -292,7 +292,7 @@ async function syncRankRoles(client, guildId) {
             if (!(wanted.get(member.id) ?? []).includes(spec.tier)) {
                 try {
                     await member.roles.remove(role,
-                        'Rank de call do Gael');
+                        'Rank de call do Ultron');
                     console.log('[RANK] removido:', spec.name, 'de',
                         member.user?.username ?? member.id,
                         '(fora da faixa do cargo)');
@@ -364,7 +364,7 @@ function registerCommands(client) {
             switch (i.commandName) {
                 case 'hub':
                 case 'painel': {
-                    // Activity (Gael Hub Music) DESATIVADA a pedido do
+                    // Activity (Ultron Hub Music) DESATIVADA a pedido do
                     // Yuri em 2026-12-20: painel é no chat mesmo.
                     // Reativar só quando ele pedir para habilitar.
                     return music.openDashboard(i).catch(() => {});
@@ -583,14 +583,14 @@ function registerCommands(client) {
                     syncSessions(client);
                     return i.reply(disable
                         ? '🔴 Ranking automático desativado. Voltou ao modo voluntário (/participar).'
-                        : '✅ Ranking automático ativado. O Gael já detecta todo mundo em call, sem precisar de /participar.');
+                        : '✅ Ranking automático ativado. O Ultron já detecta todo mundo em call, sem precisar de /participar.');
                 }
 
                 case 'auditinfo': {
                     const settings = settingsFor(guild);
                     const active = activeCategories(settings);
                     const lines = [
-                        '**O que o Gael registra neste servidor**',
+                        '**O que o Ultron registra neste servidor**',
                         ''
                     ];
                     if (active.length) {

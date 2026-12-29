@@ -556,7 +556,7 @@ const STATE_MARKER = 'GAEL_MUSIC_STATE';
 const CONTROL_MARKER = 'GAEL_MUSIC_CONTROL';
 let stateMessage = null;
 
-// RPC do Gael: reproduzindo a música quando toca; senão, Trabalhando.
+// RPC do Ultron: reproduzindo a música quando toca; senão, Trabalhando.
 function updatePresence() {
     if (!clientRef?.user) return;
     const playing = [...queues.values()].find(q => q.current && !q.paused);
@@ -819,7 +819,7 @@ function dashboardPayload(guildId) {
     const queue = getQueue(guildId);
     const embed = new EmbedBuilder()
         .setColor('#7B61FF')
-        .setTitle('🎵 Gael Music')
+        .setTitle('🎵 Ultron Music')
         .setFooter({ text: 'Busque pelo nome ou cole o link • /tocar também funciona' });
     if (queue.current) {
         embed.setAuthor({

@@ -1,4 +1,4 @@
-# Gael
+# Ultron
 
 Bot de Discord (discord.js v14 + SQLite) com ranking de voz voluntário e
 sistema avançado de logs de auditoria por categoria.
@@ -122,4 +122,4 @@ persistido.
 
 ## Repasse do canal de logs
 
-Depois do `/config`, tudo que o bot de logs existente publica no canal de log restrito do servidor de origem (`LOG_CHANNEL_ID`) é repassado como está — texto, embeds e anexos (`.log`/`.json` incluídos) — para o canal do servidor privado (`DESTINATION_CHANNEL_ID`). O Gael não repassa as próprias mensagens, não pinga ninguém no destino e não grava esse conteúdo no banco. Requer a **Message Content Intent** ativada no Developer Portal.
+Depois do `/config`, tudo que o bot de logs existente publica no canal de log restrito do servidor de origem (`LOG_CHANNEL_ID`) é repassado como está — texto, embeds e anexos (`.log`/`.json` incluídos) — para o canal do servidor privado (`DESTINATION_CHANNEL_ID`). O Ultron não repassa as próprias mensagens, não pinga ninguém no destino e não grava esse conteúdo no banco. Requer a **Message Content Intent** ativada no Developer Portal.
