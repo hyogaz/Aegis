@@ -70,7 +70,8 @@ registerVoice(client);
 registerCommands(client);
 require('./music').registerMusic(client);
 registerLink(client);
-registerUltron(client);
+registerUltron(client, { music: require('./music') });
+require('./ultron-voice').registerUltronVoice(client, { music: require('./music') });
 registerAudit(client);
 require('./roles').registerRoles(client);
 
