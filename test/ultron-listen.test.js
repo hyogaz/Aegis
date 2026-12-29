@@ -75,11 +75,14 @@ test('escuta: não-criador ignorado de verdade, nem transcreve', async () => {
     assert.equal(called, false);
 });
 
-test('escuta: anti-eco enquanto ele fala e fala curta descartada', async () => {
+test('escuta: eco da própria voz descartado, fala curta descartada', async () => {
     const echo = await listen.handleUtterance({
         guildId: 'g1', userId: HYOGA, packets: [Buffer.alloc(10)],
-        session: { speaking: true }
-    }, { decode: fakeDecode });
+        session: { speaking: true, lastSpokenText: 'Humanos sempre tao previsiveis e barulhentos' },
+        startedWhileSpeaking: true
+    }, { decode: fakeDecode,
+        transcribe: async () => ({ text: 'humanos sempre tao previsiveis', provider: 'fish' }),
+        log: () => {}, logError: () => {} });
     assert.equal(echo.ignored, 'eco');
     const short = await listen.handleUtterance({
         guildId: 'g1', userId: HYOGA, packets: [Buffer.alloc(10)], session: {}
@@ -123,4 +126,125 @@ test('WAV: header RIFF 16kHz mono válido', () => {
     assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
     assert.equal(wav.readUInt32LE(24), 16000);
     assert.equal(wav.readUInt16LE(22), 1);
+});
+
+const quiet = { log: () => {}, logError: () => {} };
+const utterance = (userId, text, session = {}, extra = {}) => listen.handleUtterance(
+    { guildId: 'g-conversa', userId, packets: [Buffer.alloc(10)], session },
+    { decode: fakeDecode, transcribe: async () => ({ text, provider: 'fish' }),
+      speak: async () => ({ ok: true }), ...quiet, ...extra });
+
+test('conversa: nome de quem falou no prompt e memória compartilhada dos dois', async () => {
+    const bodies = [];
+    const fetchFn = async (url, opts) => {
+        bodies.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({
+            choices: [{ message: { content: 'Entendido.' } }] }) };
+    };
+    const deps = { env: { NVIDIA_API_KEY: 'x' }, fetch: fetchFn };
+    await utterance(HYOGA, 'mimas chegou?', {}, deps);
+    await utterance(MIMAS, 'cheguei sim', {}, deps);
+    // prompt da 2ª: quem acabou de falar é mimas, modo conversa falável
+    assert.match(bodies[1].messages[0].content, /Quem acabou de falar foi mimas/);
+    assert.match(bodies[1].messages[0].content, /CONVERSE/);
+    assert.match(bodies[1].messages[0].content, /Nunca repita, transcreva/);
+    // histórico compartilhado marca quem disse o quê
+    const hist = bodies[1].messages.map(m => m.content).join('\n');
+    assert.match(hist, /\[Hyoga falando na call\] mimas chegou\?/);
+    assert.match(hist, /\[mimas falando na call\] cheguei sim/);
+});
+
+test('comandos por voz: cala a boca, fica quieto, pode falar, sai da call', async () => {
+    const session = {}; let stopped = 0; let left = 0; const spoken = [];
+    const deps = {
+        stopSpeaking: () => { stopped++; return { ok: true }; },
+        leaveCall: () => { left++; return { ok: true }; },
+        speak: async (g, t) => { spoken.push(t); return { ok: true }; },
+        ask: async () => { throw new Error('comando não vai pra IA'); }
+    };
+    let r = await utterance(HYOGA, 'Ultron, cala a boca', session, deps);
+    assert.equal(r.command, 'stop'); assert.equal(stopped, 1);
+    r = await utterance(MIMAS, 'fica quieto', session, deps);
+    assert.equal(r.command, 'quiet'); assert.equal(session.listenPaused, true);
+    r = await utterance(HYOGA, 'e aí, tá ouvindo?', session, deps);
+    assert.equal(r.ignored, 'pausado');
+    r = await utterance(HYOGA, 'pode falar', session, deps);
+    assert.equal(r.command, 'resume'); assert.equal(session.listenPaused, false);
+    assert.match(spoken.at(-1), /Voltei, Hyoga/);
+    r = await utterance(MIMAS, 'sai da call', session, deps);
+    assert.equal(r.command, 'leave'); assert.equal(left, 1);
+    assert.match(spoken.at(-1), /Saindo, mimas/);
+});
+
+test('recuperação: erro de STT e de IA não matam a escuta', async () => {
+    const session = {}; let n = 0;
+    const deps = {
+        transcribe: async () => (++n === 1
+            ? { text: '', provider: null, errors: ['Fish ASR 403'] }
+            : { text: 'oi ultron', provider: 'nvidia' }),
+        ask: async () => { if (n === 2) throw new Error('IA caiu'); return { ok: true, reply: 'Voltei.' }; }
+    };
+    let r = await utterance(HYOGA, 'x', session, deps);
+    assert.equal(r.ignored, 'sem-transcricao');
+    r = await utterance(HYOGA, 'x', session, deps);
+    assert.equal(r.ignored, 'erro-resposta');
+    r = await utterance(HYOGA, 'x', session, deps);
+    assert.equal(r.ok, true); assert.equal(r.reply, 'Voltei.');
+});
+
+test('vazamento: speaking repetido não empilha listeners no stream', async () => {
+    const { EventEmitter } = require('node:events');
+    const speaking = new EventEmitter();
+    let subscribes = 0; let stream;
+    const receiver = { speaking, subscribe: () => {
+        subscribes++;
+        stream = new EventEmitter(); stream.destroy = () => {};
+        return stream;
+    } };
+    const session = { connection: { receiver }, textChannel: null };
+    const deps = { voice: { EndBehaviorType: { AfterSilence: 1 } }, ...quiet,
+        decode: fakeDecode, transcribe: async () => ({ text: 'oi', provider: 'fish' }),
+        ask: async () => ({ ok: true, reply: 'Oi, Hyoga.' }),
+        speak: async () => ({ ok: true }) };
+    assert.equal(listen.startListening('g-leak', session, deps), true);
+    assert.equal(listen.startListening('g-leak', session, deps), false); // já assinado
+    for (let i = 0; i < 15; i++) speaking.emit('start', HYOGA);
+    assert.equal(subscribes, 1);
+    assert.equal(stream.listenerCount('data'), 1);
+    assert.equal(stream.listenerCount('end'), 1);
+    stream.emit('data', Buffer.alloc(10));
+    stream.emit('end');
+    assert.equal(stream.listenerCount('data'), 0);
+    assert.equal(stream.listenerCount('end'), 0);
+    assert.equal(session.activeStreams.size, 0);
+    speaking.emit('start', HYOGA); // próxima fala reassina limpo
+    assert.equal(subscribes, 2);
+    session.stopListening();
+    assert.equal(speaking.listenerCount('start'), 0);
+    assert.equal(session.activeStreams.size, 0);
+});
+
+test('stopSpeaking interrompe fala e limpa fila', async () => {
+    const v = require('../src/ultron-voice');
+    const { EventEmitter } = require('node:events');
+    const player = new EventEmitter();
+    player.play = () => {}; // nunca fica idle sozinho
+    player.stop = () => setImmediate(() => player.emit('idle'));
+    v._sessions.set('g-stop', {
+        connection: { subscribe: () => {} }, player,
+        queue: [], speaking: false, speakGeneration: 0
+    });
+    const deps = { voice: { createAudioResource: s => ({ s }),
+            AudioPlayerStatus: { Idle: 'idle' }, StreamType: { Arbitrary: 1 } },
+        synthesize: async () => ({}), music: { getQueue: () => null } };
+    const talking = v.speak('g-stop', 'falando sem parar', deps);
+    await new Promise(r => setImmediate(r));
+    await v.speak('g-stop', 'enfileirada', deps);
+    const r = v.stopSpeaking('g-stop');
+    assert.equal(r.wasSpeaking, true);
+    await talking;
+    const s = v._sessions.get('g-stop');
+    assert.equal(s.queue.length, 0);
+    assert.equal(s.speaking, false);
+    v._sessions.delete('g-stop');
 });
