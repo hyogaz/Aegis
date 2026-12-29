@@ -86,7 +86,8 @@ function getSession(guildId, deps = {}) {
         sessions.set(guildId, {
             connection: null, ownConnection: false,
             player: voice.createAudioPlayer(),
-            queue: [], speaking: false
+            queue: [], speaking: false, speakGeneration: 0,
+            lastSpokenText: '', lastSpokenAt: 0, listenPaused: false
         });
     }
     return sessions.get(guildId);
@@ -98,10 +99,15 @@ async function joinCreatorCall(message, deps = {}) {
     const voice = deps.voice || require('@discordjs/voice');
     const session = getSession(message.guild.id, deps);
     const musicQueue = deps.music?.getQueue?.(message.guild.id);
-    if (musicQueue?.connection) {
+    const dead = c => ['destroyed', 'disconnected'].includes(c?.state?.status);
+    if (musicQueue?.connection && !dead(musicQueue.connection)) {
         session.connection = musicQueue.connection; // mesma conexão da música
         session.ownConnection = false;
-    } else if (!session.connection) {
+    } else if (!session.connection || dead(session.connection)) {
+        // Conexão velha morta (reconexão/queda): descarta e entra de novo,
+        // senão a escuta fica assinada num receiver que não existe mais.
+        try { session.stopListening?.(); } catch { /* ok */ }
+        session.connection = null;
         session.connection = voice.joinVoiceChannel({
             channelId: voiceChannel.id,
             guildId: message.guild.id,
@@ -120,26 +126,55 @@ async function joinCreatorCall(message, deps = {}) {
     return { ok: true, channel: voiceChannel, session };
 }
 
+// Interrompe a fala atual e limpa a fila ("cala a boca" por voz).
+// Geração nova invalida o loop antigo: ele não retoma música nem
+// apaga o estado de uma fala nova que comece logo depois.
+function stopSpeaking(guildId) {
+    const session = sessions.get(guildId);
+    if (!session) return { ok: false };
+    session.speakGeneration = (session.speakGeneration || 0) + 1;
+    session.queue.length = 0;
+    const wasSpeaking = session.speaking;
+    session.speaking = false;
+    try { session.player.stop(true); } catch { /* já parado */ }
+    console.log(`[ULTRON-VOZ] fala interrompida (guild ${guildId}, estava falando: ${wasSpeaking})`);
+    return { ok: true, wasSpeaking };
+}
+
 async function speak(guildId, text, deps = {}) {
     const session = sessions.get(guildId);
     if (!session?.connection) return { ok: false, error: 'sem conexão de voz' };
     session.queue.push(text);
     if (session.speaking) return { ok: true, queued: true };
     session.speaking = true;
+    const generation = session.speakGeneration || 0;
     const voice = deps.voice || require('@discordjs/voice');
     const musicQueue = deps.music?.getQueue?.(guildId);
     const musicWasPlaying = !!(musicQueue?.current && !musicQueue.paused);
     try {
         if (musicWasPlaying) deps.music.pause(guildId); // ducking
         session.connection.subscribe(session.player);
-        while (session.queue.length) {
+        while (session.queue.length && generation === (session.speakGeneration || 0)) {
             const next = session.queue.shift();
             const stream = await synthesize(next, deps);
+            if (generation !== (session.speakGeneration || 0)) break; // calaram ele
+            session.lastSpokenText = String(next);
+            session.lastSpokenAt = Date.now();
             const resource = voice.createAudioResource(stream, { inputType: voice.StreamType.Arbitrary });
+            // Timeout por fala: player que nunca fica Idle (stream TTS
+            // travado) não pode prender speaking=true e matar a escuta.
+            const timeoutMs = deps.speakTimeoutMs ||
+                Math.min(90000, 15000 + String(next).length * 150);
             await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    cleanup();
+                    try { session.player.stop(true); } catch { /* ok */ }
+                    reject(new Error(`timeout de fala (${timeoutMs}ms)`));
+                }, timeoutMs);
                 const done = () => { cleanup(); resolve(); };
                 const fail = err => { cleanup(); reject(err); };
                 const cleanup = () => {
+                    clearTimeout(timer);
                     session.player.off?.(voice.AudioPlayerStatus.Idle, done);
                     session.player.off?.('error', fail);
                 };
@@ -150,11 +185,17 @@ async function speak(guildId, text, deps = {}) {
         }
         return { ok: true };
     } catch (err) {
+        session.queue.length = 0; // erro não deixa fila órfã pra próxima fala
+        console.error('[ULTRON-VOZ] TTS/fala falhou:', err.message);
         return { ok: false, error: `TTS falhou: ${err.message}` };
     } finally {
-        session.speaking = false;
-        if (musicQueue?.player) session.connection.subscribe(musicQueue.player);
-        if (musicWasPlaying) deps.music.resume(guildId);
+        if (generation === (session.speakGeneration || 0)) {
+            session.speaking = false;
+            if (musicQueue?.player && session.connection) {
+                try { session.connection.subscribe(musicQueue.player); } catch { /* ok */ }
+            }
+            if (musicWasPlaying) deps.music.resume(guildId);
+        }
     }
 }
 
@@ -162,6 +203,8 @@ function leaveCall(guildId, deps = {}) {
     const session = sessions.get(guildId);
     if (!session) return { ok: false };
     session.queue.length = 0;
+    session.speakGeneration = (session.speakGeneration || 0) + 1;
+    session.speaking = false;
     try { session.stopListening?.(); } catch { /* ok */ }
     try { session.player.stop(true); } catch { /* já parado */ }
     if (session.ownConnection) {
@@ -203,12 +246,22 @@ async function maybeSpeakReply(message, replyText, deps = {}) {
 }
 
 function registerUltronVoice(client, deps = {}) {
-    client.on('voiceStateUpdate', (oldState) => {
-        const guildId = oldState.guild?.id;
+    client.on('voiceStateUpdate', (oldState, newState) => {
+        const guildId = oldState.guild?.id || newState?.guild?.id;
         const session = guildId && sessions.get(guildId);
         if (!session?.connection) return;
-        const channel = oldState.guild.channels.cache.get(
-            session.connection.joinConfig?.channelId);
+        const botChannelId = session.connection.joinConfig?.channelId;
+        // Criador entrou (ou voltou) pra call onde o Ultron já está:
+        // reassina a escuta — sem isso ele fica surdo pra quem chegou depois.
+        if (newState?.channelId && newState.channelId === botChannelId &&
+            CREATOR_IDS.has(String(newState.id || newState.member?.id))) {
+            try {
+                (deps.listen || require('./ultron-listen'))
+                    .startListening(guildId, session, deps);
+                console.log(`[ULTRON-ESCUTA] criador entrou na call, escuta (re)assinada (guild ${guildId})`);
+            } catch (err) { console.error('[ULTRON-ESCUTA]', err.message); }
+        }
+        const channel = oldState.guild?.channels?.cache?.get(botChannelId);
         const humans = channel?.members?.filter(m => !m.user.bot).size ?? 0;
         if (humans === 0) leaveCall(guildId, deps); // sozinho, sai
     });
@@ -216,5 +269,6 @@ function registerUltronVoice(client, deps = {}) {
 
 module.exports = {
     CREATOR_IDS, voiceIntent, synthesize, synthesizeFish, joinCreatorCall, speak,
-    leaveCall, maybeSpeakReply, registerUltronVoice, _sessions: sessions
+    stopSpeaking, getSession, leaveCall, maybeSpeakReply, registerUltronVoice,
+    _sessions: sessions
 };

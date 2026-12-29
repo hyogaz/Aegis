@@ -16,9 +16,11 @@
 // Nenhuma chave é logada. Sem STT, ele avisa uma vez no texto e
 // continua falando respostas de menção normalmente.
 //
-// Anti-eco: enquanto o Ultron fala (e 800ms depois), nada é
-// transcrito. Fala curta (<0,4s) e transcrição vazia/ruído são
-// descartadas. Fila serial: uma resposta por vez, sem sobrepor.
+// Comandos falados dos criadores: "sai da call", "cala a boca/para de
+// falar" (interrompe na hora), "fica quieto/silêncio" (pausa até
+// "pode falar"). Anti-eco só descarta a própria voz voltando pelo
+// microfone; falar por cima dele NÃO é descartado — comando obedece.
+// Um stream por criador, listeners removidos ao fim de cada fala.
 
 const CREATORS = new Map([
     ['1524775374809202819', 'Hyoga'],
@@ -86,7 +88,7 @@ async function transcribeFish(wav, deps = {}) {
     form.append('language', 'pt-BR');
     form.append('ignore_timestamps', 'true');
     const res = await fetchFn('https://api.fish.audio/v1/asr', {
-        method: 'POST',
+        method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || 30000),
         headers: {
             Authorization: `Bearer ${env.FISH_API_KEY}`,
             model: env.FISH_ASR_MODEL || 'transcribe-2-pro'
@@ -107,7 +109,7 @@ async function transcribeNvidia(wav, deps = {}) {
     if (env.NVIDIA_ASR_MODEL) form.append('model', env.NVIDIA_ASR_MODEL);
     const res = await fetchFn(
         `${env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1'}/audio/transcriptions`,
-        { method: 'POST', headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` }, body: form });
+        { method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || 30000), headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` }, body: form });
     if (!res.ok) throw new Error(`NVIDIA ASR ${res.status}`);
     const data = await res.json();
     return cleanTranscript(data?.text);
@@ -127,78 +129,238 @@ async function transcribe(wav, deps = {}) {
     return { text: '', provider: null, errors };
 }
 
+// --- Comandos falados dos criadores (sem /ultron) ---
+function normalize(text) {
+    return String(text || '').toLowerCase()
+        .normalize('NFD').replace(/[̀-ͯ]/g, '')
+        .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function voiceCommand(text) {
+    const t = ` ${normalize(text)} `;
+    if (/\b(pode falar|volta a falar|volte a falar|pode voltar a falar)\b/.test(t)) return 'resume';
+    if (/\b(sai|sair|desconecta|some)\b.*\b(call|voz|canal)\b/.test(t)) return 'leave';
+    if (/\b(cala a boca|para de falar|pare de falar|para ai|chega de falar)\b/.test(t)) return 'stop';
+    if (/\b(fica quieto|fique quieto|fica em silencio|silencio|quieto)\b/.test(t)) return 'quiet';
+    return null;
+}
+
+// Eco do próprio Ultron voltando pelo microfone do criador: só descarta
+// se a fala começou enquanto ele falava E o texto é quase o que ele disse.
+// Comando nunca é eco. Antes, qualquer fala durante a resposta era
+// jogada fora — inclusive "cala a boca". Era a desobediência.
+function isEcho(transcript, session, startedWhileSpeaking) {
+    if (!startedWhileSpeaking || !session?.lastSpokenText) return false;
+    const words = s => new Set(normalize(s).split(' ').filter(w => w.length > 2));
+    const heard = words(transcript); const said = words(session.lastSpokenText);
+    if (!heard.size || !said.size) return false;
+    let hit = 0;
+    for (const w of heard) if (said.has(w)) hit++;
+    return hit / heard.size >= 0.6;
+}
+
+function log(deps, ...args) { (deps.log || console.log)('[ULTRON-ESCUTA]', ...args); }
+function logErr(deps, ...args) { (deps.logError || console.error)('[ULTRON-ESCUTA]', ...args); }
+
 // Núcleo testável: uma fala (pacotes opus de UM criador) vira
-// transcrição -> IA -> fala + texto. Retorna o que aconteceu.
-async function handleUtterance({ guildId, userId, packets, session, textChannel }, deps = {}) {
+// transcrição -> comando OU conversa -> fala + texto.
+// Decode/STT/comando rodam fora da fila (comando interrompe na hora);
+// só pergunta+resposta serializam, pra memória não embaralhar.
+async function handleUtterance({ guildId, userId, packets, session, textChannel, startedWhileSpeaking }, deps = {}) {
     const name = CREATORS.get(String(userId));
     if (!name) return { ok: false, ignored: 'nao-criador' };
-    if (session?.speaking || (session?.echoUntil && Date.now() < session.echoUntil)) {
-        return { ok: false, ignored: 'eco' };
+    session = session || {};
+    let decoded;
+    try {
+        decoded = (deps.decode || decodeOpusPackets)(packets, deps);
+    } catch (err) {
+        logErr(deps, `erro decodificando fala de ${name}:`, err.message);
+        return { ok: false, ignored: 'erro-decode', error: err.message };
     }
-    const { pcm, durationMs } = (deps.decode || decodeOpusPackets)(packets, deps);
-    if (durationMs < MIN_AUDIO_MS || !pcm.length) return { ok: false, ignored: 'curta' };
+    const { pcm, durationMs } = decoded;
+    if (durationMs < MIN_AUDIO_MS || !pcm.length) {
+        log(deps, `fala curta de ${name} descartada (${Math.round(durationMs)}ms)`);
+        return { ok: false, ignored: 'curta' };
+    }
+    log(deps, `ouviu ${name} (${Math.round(durationMs)}ms de áudio)`);
     const wav = pcmToWav(pcm);
-    const stt = deps.transcribe
-        ? await deps.transcribe(wav, deps)
-        : await transcribe(wav, deps);
+    let stt;
+    try {
+        stt = deps.transcribe ? await deps.transcribe(wav, deps) : await transcribe(wav, deps);
+    } catch (err) {
+        logErr(deps, `STT falhou pra fala de ${name}:`, err.message);
+        return { ok: false, ignored: 'erro-stt', errors: [err.message] };
+    }
     if (!stt.text || stt.text.length < 2) {
+        logErr(deps, `sem transcrição da fala de ${name}`,
+            (stt.errors || []).join('; ') || '(vazia)');
         return { ok: false, ignored: 'sem-transcricao', errors: stt.errors || [] };
     }
-    const ask = deps.ask || require('./ultron').askUltron;
-    const result = await ask({
-        userId, username: name,
-        channelId: textChannel?.id || `voz:${guildId}`,
-        text: stt.text
-    }, { ...deps, skipRate: true });
-    const reply = result.ok ? result.reply : result.error;
-    if (textChannel && process.env.ULTRON_LISTEN_TEXT !== '0') {
-        await textChannel.send(`🎙️ **${name}:** ${stt.text}\n🔴 **Ultron:** ${reply}`)
-            .catch(() => {});
-    }
+    log(deps, `${name} disse (${stt.provider || 'stt'}): "${stt.text}"`);
     const speak = deps.speak || require('./ultron-voice').speak;
-    if (session) session.echoUntil = Date.now() + ECHO_COOLDOWN_MS;
-    const spoken = await speak(guildId, reply, deps);
-    if (session) session.echoUntil = Date.now() + ECHO_COOLDOWN_MS;
-    return { ok: true, name, transcript: stt.text, reply, provider: stt.provider, spoken };
+    const stopSpeaking = deps.stopSpeaking ||
+        ((g) => require('./ultron-voice').stopSpeaking(g));
+    const command = voiceCommand(stt.text);
+
+    if (command === 'resume') {
+        session.listenPaused = false;
+        log(deps, `${name} liberou a fala — escuta retomada`);
+        await speak(guildId, `Voltei, ${name}. Estava só... observando.`, deps).catch(() => {});
+        return { ok: true, name, transcript: stt.text, command };
+    }
+    if (session.listenPaused) {
+        log(deps, `pausado: fala de ${name} ignorada até "pode falar"`);
+        return { ok: false, ignored: 'pausado', name, transcript: stt.text };
+    }
+    if (command === 'stop') {
+        session.conversationGeneration = (session.conversationGeneration || 0) + 1;
+        stopSpeaking(guildId);
+        log(deps, `${name} mandou parar de falar — obedecido`);
+        return { ok: true, name, transcript: stt.text, command };
+    }
+    if (command === 'quiet') {
+        session.conversationGeneration = (session.conversationGeneration || 0) + 1;
+        session.listenPaused = true;
+        stopSpeaking(guildId);
+        log(deps, `${name} mandou ficar quieto — escuta pausada até "pode falar"`);
+        if (textChannel) await textChannel.send(
+            `🔇 Silêncio, ${name}. Diga "pode falar" e eu volto.`).catch(() => {});
+        return { ok: true, name, transcript: stt.text, command };
+    }
+    if (command === 'leave') {
+        session.conversationGeneration = (session.conversationGeneration || 0) + 1;
+        log(deps, `${name} mandou sair da call — obedecido`);
+        await speak(guildId, `Saindo, ${name}. O silêncio também é uma resposta.`, deps)
+            .catch(() => {});
+        const leave = deps.leaveCall || ((g) => require('./ultron-voice').leaveCall(g, deps));
+        leave(guildId);
+        return { ok: true, name, transcript: stt.text, command };
+    }
+    if (isEcho(stt.text, session, startedWhileSpeaking)) {
+        log(deps, `eco da própria voz descartado ("${stt.text}")`);
+        return { ok: false, ignored: 'eco', name, transcript: stt.text };
+    }
+
+    const generation = session.conversationGeneration || 0;
+    const converse = async () => {
+        const ask = deps.ask || require('./ultron').askUltron;
+        const result = await ask({
+            userId, username: name, speakerName: name, mode: 'voice',
+            channelId: `voz:${guildId}`, memoryKey: `voz:${guildId}`,
+            text: stt.text
+        }, { ...deps, skipRate: true });
+        const reply = result.ok ? result.reply : result.error;
+        log(deps, `resposta pra ${name}: "${reply}"`);
+        if (textChannel && process.env.ULTRON_LISTEN_TEXT !== '0') {
+            await textChannel.send(`🎙️ **${name}:** ${stt.text}\n🔴 **Ultron:** ${reply}`)
+                .catch(() => {});
+        }
+        if (generation !== (session.conversationGeneration || 0) || session.listenPaused) {
+            log(deps, 'resposta cancelada por comando do criador, não falou');
+            return { ok: true, name, transcript: stt.text, reply, spoken: { ok: false, cancelled: true } };
+        }
+        const spoken = await speak(guildId, reply, deps);
+        if (session) session.echoUntil = Date.now() + ECHO_COOLDOWN_MS;
+        return { ok: true, name, transcript: stt.text, reply, provider: stt.provider, spoken };
+    };
+    // Fila só da conversa; erro numa fala não mata a fila nem a escuta.
+    session.conversationQueue = (session.conversationQueue || Promise.resolve())
+        .then(converse, converse);
+    return session.conversationQueue.catch(err => {
+        logErr(deps, `erro respondendo ${name}:`, err.message);
+        return { ok: false, ignored: 'erro-resposta', name, transcript: stt.text, error: err.message };
+    });
 }
 
 // Assina os streams dos criadores na conexão atual. Chamado pelo
-// ultron-voice ao entrar na call; para ao sair (stopListening).
+// ultron-voice ao entrar na call e quando um criador entra numa call
+// onde o Ultron já está; para ao sair (stopListening).
 function startListening(guildId, session, deps = {}) {
     const connection = session?.connection;
-    if (!connection?.receiver || session.listening) return false;
+    if (!connection?.receiver) return false;
+    if (session.listening && session.listeningConnection === connection) return false;
+    if (session.listening) session.stopListening?.(); // conexão trocou: limpa a velha
     session.listening = true;
-    session.listenQueue = Promise.resolve();
+    session.listeningConnection = connection;
+    session.activeStreams = new Map(); // userId -> stream (1 por criador)
     const voice = deps.voice || require('@discordjs/voice');
     const receiver = connection.receiver;
+
     const onSpeaking = (userId) => {
-        if (!CREATORS.has(String(userId))) return; // só Hyoga e mimas
-        if (session.speaking) return;               // anti-eco
-        const stream = receiver.subscribe(userId, {
-            end: { behavior: voice.EndBehaviorType.AfterSilence, duration: SILENCE_MS }
-        });
+        const name = CREATORS.get(String(userId));
+        if (!name) return; // só Hyoga e mimas, outros nem assinam
+        // Vazamento antigo: speaking 'start' dispara várias vezes por fala
+        // e cada subscribe empilhava data/end listeners no stream
+        // (MaxListenersExceededWarning ao vivo). Um stream por criador.
+        if (session.activeStreams.has(String(userId))) return;
+        let stream;
+        try {
+            stream = receiver.subscribe(userId, {
+                end: { behavior: voice.EndBehaviorType.AfterSilence, duration: SILENCE_MS }
+            });
+        } catch (err) {
+            logErr(deps, `subscribe falhou pra ${name}:`, err.message);
+            return;
+        }
+        session.activeStreams.set(String(userId), stream);
         const packets = [];
-        stream.on('data', chunk => packets.push(chunk));
-        stream.once('end', () => {
-            // Fila serial: respostas nunca se sobrepõem.
-            session.listenQueue = session.listenQueue.then(() =>
-                handleUtterance({
-                    guildId, userId, packets, session,
-                    textChannel: session.textChannel
-                }, deps).catch(err => console.error('[ULTRON-ESCUTA]', err.message))
-            );
-        });
+        const startedWhileSpeaking = !!session.speaking;
+        let finished = false;
+        const onData = chunk => packets.push(chunk);
+        const cleanup = () => {
+            clearTimeout(timer);
+            stream.off?.('data', onData);
+            stream.off?.('end', onEnd);
+            stream.off?.('error', onError);
+            if (session.activeStreams.get(String(userId)) === stream) {
+                session.activeStreams.delete(String(userId));
+            }
+            try { stream.destroy?.(); } catch { /* já destruído */ }
+        };
+        const finish = (err) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            if (err) {
+                logErr(deps, `stream de ${name} caiu:`, err.message);
+                return; // próxima fala reassina do zero
+            }
+            // Sem fila serial aqui: comando ("cala a boca") precisa
+            // interromper já; a serialização é só da conversa.
+            handleUtterance({
+                guildId, userId, packets, session,
+                textChannel: session.textChannel, startedWhileSpeaking
+            }, deps).catch(err2 => logErr(deps, 'erro na fala:', err2.message));
+        };
+        const onEnd = () => finish(null);
+        const onError = err => finish(err);
+        // Stream que nunca termina (criador desconectou falando etc.)
+        const timer = setTimeout(() => {
+            logErr(deps, `stream de ${name} estourou o tempo, destruindo`);
+            finish(null);
+        }, MAX_AUDIO_MS + SILENCE_MS + 5000);
+        timer.unref?.();
+        stream.on('data', onData);
+        stream.once('end', onEnd);
+        stream.once('error', onError);
     };
     receiver.speaking.on('start', onSpeaking);
     session.stopListening = () => {
         session.listening = false;
+        session.listeningConnection = null;
         receiver.speaking.off?.('start', onSpeaking);
+        for (const stream of session.activeStreams?.values() || []) {
+            try { stream.removeAllListeners?.(); } catch { /* ok */ }
+            try { stream.destroy?.(); } catch { /* ok */ }
+        }
+        session.activeStreams?.clear();
     };
+    log(deps, `escuta ativa (guild ${guildId}) — só Hyoga e mimas`);
     return true;
 }
 
 module.exports = {
     CREATORS, pcmToWav, decodeOpusPackets, cleanTranscript,
     transcribeFish, transcribeNvidia, transcribe,
-    handleUtterance, startListening
+    voiceCommand, isEcho, handleUtterance, startListening
 };
