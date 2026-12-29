@@ -135,13 +135,52 @@ function creatorsInChannel(guild, channelId) {
     return found;
 }
 
-function watchConnection(guildId, connection, deps) {
-    if (!connection?.on || connection.__ultronWatched) return;
+// (Re)inicia a escuta do zero na conexão atual: para a assinatura
+// velha (streams mortos) e assina Hyoga/mimas de novo, logando.
+function restartListening(guildId, session, deps = {}, context = {}) {
+    const channelId = context.channel?.id || session.channelId;
+    const present = context.guild && channelId
+        ? creatorsInChannel(context.guild, channelId)
+        : (session.presentCreatorIds || []);
+    session.presentCreatorIds = present;
+    try { session.stopListening?.(); } catch { /* assinatura velha já morta */ }
+    session.listening = false;
+    session.listeningConnection = null;
+    try {
+        return (deps.listen || require('./ultron-listen'))
+            .startListening(guildId, session, { ...deps, presentCreatorIds: present });
+    } catch (err) {
+        logVE(deps, 'reiniciar escuta falhou:', err.message);
+        return false;
+    }
+}
+
+function watchConnection(guildId, connection, deps, context = {}) {
+    if (!connection?.on) return;
+    // Contexto sempre atualizado (canal pode mudar); listener é um só.
+    connection.__ultronContext = { ...connection.__ultronContext, ...context, deps };
+    if (connection.__ultronWatched) return;
     connection.__ultronWatched = true;
-    connection.on('stateChange', (oldS, newS) =>
-        logV(deps, `conexão guild ${guildId}: ${oldS?.status} -> ${newS?.status}`));
+    connection.on('stateChange', (oldS, newS) => {
+        const ctx = connection.__ultronContext || {};
+        const d = ctx.deps || deps;
+        logV(d, `conexão guild ${guildId}: ${oldS?.status} -> ${newS?.status}`);
+        const session = sessions.get(guildId);
+        if (!session || session.connection !== connection) return;
+        if (newS?.status === 'ready') {
+            // Reconexão (disconnected -> ready) NÃO chamava
+            // startListening: ele voltava pra call surdo, sem log de
+            // escuta. Toda conexão ready (re)assina Hyoga/mimas.
+            logV(d, `conexão ready guild ${guildId} — (re)iniciando escuta`);
+            restartListening(guildId, session, d, ctx);
+        } else if (['disconnected', 'destroyed'].includes(newS?.status)) {
+            logV(d, `conexão ${newS.status} guild ${guildId} — escuta suspensa até o próximo ready`);
+            try { session.stopListening?.(); } catch { /* ok */ }
+        }
+    });
     connection.on('error', err =>
-        logVE(deps, `erro de conexão guild ${guildId}:`, err.message));
+        logVE(connection.__ultronContext?.deps || deps,
+            `erro de conexão guild ${guildId}:`, err.message));
 }
 
 // Entrada de verdade num canal. SEMPRE chama joinVoiceChannel com
@@ -208,7 +247,7 @@ async function joinChannel({ guild, channel, textChannel, reason = 'manual' }, d
                 try { connection.subscribe(musicQueue.player); } catch { /* ok */ }
             }
         }
-        watchConnection(guildId, connection, deps);
+        watchConnection(guildId, connection, deps, { guild, channel });
         if (voice.entersState && voice.VoiceConnectionStatus?.Ready &&
             connection.state?.status && connection.state.status !== 'ready') {
             try {
@@ -221,12 +260,20 @@ async function joinChannel({ guild, channel, textChannel, reason = 'manual' }, d
             }
         }
     }
+    if (session.connection) {
+        watchConnection(guildId, session.connection, deps, { guild, channel });
+    }
     const present = creatorsInChannel(guild, channel.id);
     session.presentCreatorIds = present;
-    try {
-        (deps.listen || require('./ultron-listen'))
-            .startListening(guildId, session, { ...deps, presentCreatorIds: present });
-    } catch (err) { console.error('[ULTRON-ESCUTA]', err.message); }
+    if (session.listening && session.listeningConnection === session.connection) {
+        // O ready da conexão já (re)assinou via watchConnection.
+        logV(deps, `escuta já ativa guild ${guildId} — assinando Hyoga e mimas`);
+    } else {
+        try {
+            (deps.listen || require('./ultron-listen'))
+                .startListening(guildId, session, { ...deps, presentCreatorIds: present });
+        } catch (err) { console.error('[ULTRON-ESCUTA]', err.message); }
+    }
     logV(deps, `na call ${channel.name || channel.id}, ouvindo: ${present.map(id => CREATOR_NAMES.get(id)).join(', ') || 'aguardando criador'}`);
     return { ok: true, channel, session };
 }
@@ -460,5 +507,6 @@ module.exports = {
     joinChannel, joinCreatorCall, speak, stopSpeaking, getSession, leaveCall,
     maybeSpeakReply, registerUltronVoice, handleVoiceStateUpdate,
     scanGuildsForCreators, creatorsInChannel, missingPermissions,
+    watchConnection, restartListening,
     _sessions: sessions, _noAutoJoinUntil: noAutoJoinUntil
 };

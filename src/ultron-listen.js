@@ -20,6 +20,11 @@
 // 401/402/403 pula o Fish por 30min. Nenhuma chave é logada;
 // corpo de erro vai pro log truncado pra diagnosticar.
 //
+// NVCF tem cold start: a 1ª fala estourou 30s ao vivo acordando a
+// função. Timeout STT é 90s, timeout/5xx tem retry 1x, e ao entrar
+// na call um warmup em background (silêncio 0,5s) acorda a função
+// antes da primeira fala real, sem bloquear a escuta.
+//
 // Comandos falados dos criadores: "sai da call", "cala a boca/para de
 // falar" (interrompe na hora), "fica quieto/silêncio" (pausa até
 // "pode falar"). Anti-eco só descarta a própria voz voltando pelo
@@ -34,6 +39,9 @@ const SILENCE_MS = 1100;        // fim de fala
 const MIN_AUDIO_MS = 400;       // abaixo disso é ruído/clique
 const MAX_AUDIO_MS = 30000;     // teto por fala
 const ECHO_COOLDOWN_MS = 800;
+const STT_TIMEOUT_MS = 90000;   // NVCF cold start passa de 30s
+const STT_RETRY_DELAY_MS = 1000;
+const STT_WARMUP_COOLDOWN_MS = 5 * 60 * 1000;
 
 // PCM int16 mono 16kHz -> WAV (header RIFF simples)
 function pcmToWav(pcm, sampleRate = 16000) {
@@ -94,28 +102,51 @@ async function errorDetail(res, secret) {
     } catch { return ''; }
 }
 
+// Timeout (AbortSignal.timeout -> TimeoutError) ou 5xx: vale retry 1x,
+// a função NVCF já acordou durante a primeira tentativa. 4xx não.
+function isRetryableSttError(err) {
+    if (!err) return false;
+    if (err.status >= 500) return true;
+    return err.name === 'TimeoutError' || err.name === 'AbortError' ||
+        err.code === 'ETIMEDOUT' || /timeout|timed out/i.test(err.message || '');
+}
+
+async function withSttRetry(label, attempt, deps = {}) {
+    try {
+        return await attempt();
+    } catch (err) {
+        if (!isRetryableSttError(err)) throw err;
+        log(deps, `${label} falhou (${err.message}) — retry 1x`);
+        const delay = deps.retryDelayMs ?? STT_RETRY_DELAY_MS;
+        if (delay > 0) await new Promise(r => setTimeout(r, delay));
+        return attempt();
+    }
+}
+
 async function transcribeFish(wav, deps = {}) {
     const env = deps.env || process.env;
     const fetchFn = deps.fetch || globalThis.fetch;
-    const form = new FormData();
-    form.append('audio', new Blob([wav], { type: 'audio/wav' }), 'fala.wav');
-    form.append('language', 'pt-BR');
-    form.append('ignore_timestamps', 'true');
-    const res = await fetchFn('https://api.fish.audio/v1/asr', {
-        method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || 30000),
-        headers: {
-            Authorization: `Bearer ${env.FISH_API_KEY}`,
-            model: env.FISH_ASR_MODEL || 'transcribe-2-pro'
-        },
-        body: form
-    });
-    if (!res.ok) {
-        const err = new Error(`Fish ASR ${res.status}${await errorDetail(res, env.FISH_API_KEY)}`);
-        err.status = res.status;
-        throw err;
-    }
-    const data = await res.json();
-    return cleanTranscript(data?.text);
+    return withSttRetry('Fish ASR', async () => {
+        const form = new FormData();
+        form.append('audio', new Blob([wav], { type: 'audio/wav' }), 'fala.wav');
+        form.append('language', 'pt-BR');
+        form.append('ignore_timestamps', 'true');
+        const res = await fetchFn('https://api.fish.audio/v1/asr', {
+            method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || STT_TIMEOUT_MS),
+            headers: {
+                Authorization: `Bearer ${env.FISH_API_KEY}`,
+                model: env.FISH_ASR_MODEL || 'transcribe-2-pro'
+            },
+            body: form
+        });
+        if (!res.ok) {
+            const err = new Error(`Fish ASR ${res.status}${await errorDetail(res, env.FISH_API_KEY)}`);
+            err.status = res.status;
+            throw err;
+        }
+        const data = await res.json();
+        return cleanTranscript(data?.text);
+    }, deps);
 }
 
 // Parakeet 1.1B RNNT Multilingual: 25 idiomas incl. pt-BR, hospedado
@@ -128,22 +159,25 @@ const NVIDIA_ASR_MODEL = 'nvidia/parakeet-1_1b-rnnt-multilingual-asr';
 async function transcribeNvidia(wav, deps = {}) {
     const env = deps.env || process.env;
     const fetchFn = deps.fetch || globalThis.fetch;
-    const form = new FormData();
-    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'fala.wav');
-    form.append('language', env.NVIDIA_ASR_LANGUAGE || 'multi');
-    if (env.NVIDIA_ASR_MODEL) form.append('model', env.NVIDIA_ASR_MODEL);
     const functionId = env.NVIDIA_ASR_FUNCTION_ID || NVIDIA_ASR_FUNCTION_ID;
     const url = env.NVIDIA_ASR_URL ||
         `https://${functionId}.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions`;
-    const res = await fetchFn(url,
-        { method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || 30000), headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` }, body: form });
-    if (!res.ok) {
-        const err = new Error(`NVIDIA ASR ${res.status}${await errorDetail(res, env.NVIDIA_API_KEY)}`);
-        err.status = res.status;
-        throw err;
-    }
-    const data = await res.json();
-    return cleanTranscript(data?.text);
+    // FormData novo por tentativa: retry não reusa body consumido.
+    return withSttRetry('NVIDIA ASR', async () => {
+        const form = new FormData();
+        form.append('file', new Blob([wav], { type: 'audio/wav' }), 'fala.wav');
+        form.append('language', env.NVIDIA_ASR_LANGUAGE || 'multi');
+        if (env.NVIDIA_ASR_MODEL) form.append('model', env.NVIDIA_ASR_MODEL);
+        const res = await fetchFn(url,
+            { method: 'POST', signal: AbortSignal.timeout(deps.timeoutMs || STT_TIMEOUT_MS), headers: { Authorization: `Bearer ${env.NVIDIA_API_KEY}` }, body: form });
+        if (!res.ok) {
+            const err = new Error(`NVIDIA ASR ${res.status}${await errorDetail(res, env.NVIDIA_API_KEY)}`);
+            err.status = res.status;
+            throw err;
+        }
+        const data = await res.json();
+        return cleanTranscript(data?.text);
+    }, deps);
 }
 
 // Circuit breaker do Fish: 401/402/403 = sem crédito/escopo, insistir
@@ -156,12 +190,24 @@ async function transcribe(wav, deps = {}) {
     const env = deps.env || process.env;
     const now = deps.now ? deps.now() : Date.now();
     const errors = [];
+    const timed = async (provider, fn) => {
+        const t0 = Date.now();
+        try {
+            const text = await fn();
+            const durationMs = Date.now() - t0;
+            log(deps, `transcrição ${provider} em ${durationMs}ms`);
+            return { text, provider, durationMs };
+        } catch (err) {
+            log(deps, `transcrição ${provider} falhou em ${Date.now() - t0}ms: ${err.message}`);
+            throw err;
+        }
+    };
     if (env.NVIDIA_API_KEY) {
-        try { return { text: await transcribeNvidia(wav, deps), provider: 'nvidia' }; }
+        try { return await timed('nvidia', () => transcribeNvidia(wav, deps)); }
         catch (err) { errors.push(err.message); }
     }
     if (env.FISH_API_KEY && now >= fishBlockedUntil) {
-        try { return { text: await transcribeFish(wav, deps), provider: 'fish' }; }
+        try { return await timed('fish', () => transcribeFish(wav, deps)); }
         catch (err) {
             errors.push(err.message);
             if ([401, 402, 403].includes(err.status)) {
@@ -173,6 +219,37 @@ async function transcribe(wav, deps = {}) {
         errors.push('Fish ASR pausado (circuit breaker)');
     }
     return { text: '', provider: null, errors };
+}
+
+// Warmup NVCF: silêncio 0,5s (16kHz mono int16 = 16000 bytes) só pra
+// acordar a função antes da primeira fala real. Background, nunca
+// bloqueia entrar na call nem a escuta; falha só loga. Cooldown por
+// sessão pra reentrada rápida não disparar de novo.
+function warmupStt(guildId, session, deps = {}) {
+    const env = deps.env || process.env;
+    if (!env.NVIDIA_API_KEY && !deps.warmupTranscribe) return null;
+    const now = deps.now ? deps.now() : Date.now();
+    if (session) {
+        if (session.sttWarmupPromise) return session.sttWarmupPromise;
+        if (session.sttWarmupAt && now - session.sttWarmupAt < STT_WARMUP_COOLDOWN_MS) {
+            log(deps, `warmup STT pulado (guild ${guildId}, função já aquecida há pouco)`);
+            return null;
+        }
+        session.sttWarmupAt = now;
+    }
+    const silenceWav = pcmToWav(Buffer.alloc(16000));
+    const run = deps.warmupTranscribe
+        ? () => deps.warmupTranscribe(silenceWav, deps)
+        : () => transcribeNvidia(silenceWav, deps);
+    const t0 = Date.now();
+    log(deps, `warmup STT disparado em background (guild ${guildId})`);
+    const promise = (async () => run())()
+        .then(() => log(deps, `warmup STT ok em ${Date.now() - t0}ms — função NVCF acordada`))
+        .catch(err => log(deps,
+            `warmup STT falhou em ${Date.now() - t0}ms: ${err.message} (primeira fala pode demorar)`))
+        .finally(() => { if (session) session.sttWarmupPromise = null; });
+    if (session) session.sttWarmupPromise = promise;
+    return promise;
 }
 
 // --- Comandos falados dos criadores (sem /ultron) ---
@@ -242,7 +319,8 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
             (stt.errors || []).join('; ') || '(vazia)');
         return { ok: false, ignored: 'sem-transcricao', errors: stt.errors || [] };
     }
-    log(deps, `${name} disse (${stt.provider || 'stt'}): "${stt.text}"`);
+    log(deps, `${name} disse (${stt.provider || 'stt'}` +
+        `${stt.durationMs != null ? `, transcrição em ${stt.durationMs}ms` : ''}): "${stt.text}"`);
     const speak = deps.speak || require('./ultron-voice').speak;
     const stopSpeaking = deps.stopSpeaking ||
         ((g) => require('./ultron-voice').stopSpeaking(g));
@@ -417,12 +495,16 @@ function startListening(guildId, session, deps = {}) {
             ? `assinando ${name} — presente na call, receiver pronto`
             : `assinando ${name} — aguardando entrar na call`);
     }
+    // Acorda a função NVCF já, em background: a primeira fala real
+    // não paga o cold start. Sem await — entrar na call não espera.
+    warmupStt(guildId, session, deps);
     return true;
 }
 
 module.exports = {
     CREATORS, pcmToWav, decodeOpusPackets, cleanTranscript,
     transcribeFish, transcribeNvidia, transcribe, resetFishBreaker,
+    warmupStt, isRetryableSttError, STT_TIMEOUT_MS,
     NVIDIA_ASR_FUNCTION_ID, NVIDIA_ASR_MODEL,
     voiceCommand, isEcho, handleUtterance, startListening
 };
