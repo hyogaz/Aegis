@@ -287,6 +287,15 @@ function registerUltron(client, deps = {}) {
             for (const part of chunk(text)) {
                 await message.reply({ content: part, allowedMentions: { repliedUser: false } });
             }
+            // Voz na call (opcional): se o criador estiver em call, fala
+            // a resposta. Falha de voz nunca derruba a resposta em texto.
+            try {
+                const voice = deps.ultronVoice || require('./ultron-voice');
+                await voice.maybeSpeakReply(message, result.ok ? result.reply : null,
+                    { ...deps, music: deps.music });
+            } catch (err) {
+                console.error('[ULTRON-VOZ]', err.message);
+            }
         } catch (err) {
             console.error('[ULTRON]', err.message);
         }
