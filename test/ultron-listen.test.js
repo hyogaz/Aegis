@@ -107,18 +107,57 @@ test('STT Fish: endpoint, auth, model header, multipart pt-BR', async () => {
     assert.equal(text, 'acordou, ultron?');
 });
 
-test('STT: Fish sem escopo (403) cai pra NVIDIA', async () => {
+test('STT NVIDIA: NVCF Parakeet multilíngue, multipart multi, auth', async () => {
+    let cap = null;
+    const fetchFn = async (url, opts) => {
+        cap = { url, opts };
+        return { ok: true, status: 200, json: async () => ({ text: 'oi ultron' }) };
+    };
+    const text = await listen.transcribeNvidia(listen.pcmToWav(Buffer.alloc(3200)), {
+        env: { NVIDIA_API_KEY: 'nvapi-x' }, fetch: fetchFn });
+    assert.equal(cap.url,
+        'https://71203149-d3b7-4460-8231-1be2543a1fca.invocation.api.nvcf.nvidia.com/v1/audio/transcriptions');
+    assert.equal(cap.opts.headers.Authorization, 'Bearer nvapi-x');
+    assert.equal(cap.opts.body.get('language'), 'multi');
+    assert.ok(cap.opts.body.get('file'));
+    assert.equal(text, 'oi ultron');
+});
+
+test('STT: NVIDIA principal; erro loga corpo sem chave', async () => {
+    listen.resetFishBreaker();
     const urls = [];
     const fetchFn = async (url) => {
         urls.push(url);
-        if (url.includes('fish')) return { ok: false, status: 403, json: async () => ({}) };
+        if (url.includes('nvcf')) return { ok: false, status: 404,
+            text: async () => 'function nvapi-segredo not found' };
         return { ok: true, status: 200, json: async () => ({ text: 'oi ultron' }) };
     };
     const r = await listen.transcribe(listen.pcmToWav(Buffer.alloc(3200)), {
-        env: { FISH_API_KEY: 'a', NVIDIA_API_KEY: 'b' }, fetch: fetchFn });
-    assert.equal(r.provider, 'nvidia');
-    assert.equal(r.text, 'oi ultron');
-    assert.equal(urls.length, 2);
+        env: { FISH_API_KEY: 'a', NVIDIA_API_KEY: 'nvapi-segredo' }, fetch: fetchFn });
+    assert.equal(r.provider, 'fish'); // NVIDIA caiu, Fish reserva
+    assert.match(urls[0], /invocation\.api\.nvcf\.nvidia\.com/);
+});
+
+test('STT: Fish 402 abre circuit breaker de 30min', async () => {
+    listen.resetFishBreaker();
+    let fishCalls = 0;
+    const fetchFn = async (url) => {
+        if (url.includes('fish')) { fishCalls++;
+            return { ok: false, status: 402, text: async () => 'insufficient credit' }; }
+        return { ok: false, status: 500, text: async () => 'boom' };
+    };
+    const env = { FISH_API_KEY: 'a', NVIDIA_API_KEY: 'b' };
+    const wav = listen.pcmToWav(Buffer.alloc(3200));
+    const r1 = await listen.transcribe(wav, { env, fetch: fetchFn, now: () => 1000 });
+    assert.match(r1.errors.join(';'), /Fish ASR 402: insufficient credit/);
+    assert.match(r1.errors.join(';'), /pausado por 30min/);
+    const r2 = await listen.transcribe(wav, { env, fetch: fetchFn, now: () => 2000 });
+    assert.equal(fishCalls, 1); // segunda fala nem tenta Fish
+    assert.match(r2.errors.join(';'), /circuit breaker/);
+    // depois de 30min tenta de novo
+    await listen.transcribe(wav, { env, fetch: fetchFn, now: () => 1000 + 31 * 60 * 1000 });
+    assert.equal(fishCalls, 2);
+    listen.resetFishBreaker();
 });
 
 test('WAV: header RIFF 16kHz mono válido', () => {
