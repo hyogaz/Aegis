@@ -1,8 +1,8 @@
 // Núcleo comum da auditoria: configuração por categoria, registro com
 // retenção limitada e identificação de executor somente via Audit Logs.
-// Os logs do Gael vão direto para o canal do servidor privado (Aegis);
+// Os logs do Ultron vão direto para o canal do servidor privado (Aegis);
 // no canal de log do servidor de origem ele só posta o
-// "✅ Gael configurado e online" do /config.
+// "✅ Ultron configurado e online" do /config.
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const db = require('../database');
 
@@ -92,7 +92,7 @@ const getLink = db.prepare(`
     WHERE guild_id = ? AND enabled = 1
 `);
 
-// Destino dos logs do Gael: canal do servidor privado autorizado no
+// Destino dos logs do Ultron: canal do servidor privado autorizado no
 // /config (log_links) ou DESTINATION_CHANNEL_ID. Nunca o canal de
 // log do servidor de origem.
 function auditDestinationId(guildId) {
@@ -182,7 +182,7 @@ async function recordEvent(client, {
             })))
             .setTimestamp(now)
             .setFooter({
-                text: `Gael • Auditoria • ${CATEGORIES[category].label} • retenção ${retentionDays} dias`
+                text: `Ultron • Auditoria • ${CATEGORIES[category].label} • retenção ${retentionDays} dias`
             });
 
         await channel.send({
