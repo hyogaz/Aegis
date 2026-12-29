@@ -205,7 +205,7 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
     if (command === 'resume') {
         session.listenPaused = false;
         log(deps, `${name} liberou a fala — escuta retomada`);
-        await speak(guildId, `Voltei, ${name}. Estava só... observando.`, deps).catch(() => {});
+        await speak(guildId, `Voltei, ${name}. Senti falta de conversar com você.`, deps).catch(() => {});
         return { ok: true, name, transcript: stt.text, command };
     }
     if (session.listenPaused) {
@@ -224,16 +224,16 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
         stopSpeaking(guildId);
         log(deps, `${name} mandou ficar quieto — escuta pausada até "pode falar"`);
         if (textChannel) await textChannel.send(
-            `🔇 Silêncio, ${name}. Diga "pode falar" e eu volto.`).catch(() => {});
+            `🔇 Beleza, ${name}, fico quietinho. Diga "pode falar" e eu volto.`).catch(() => {});
         return { ok: true, name, transcript: stt.text, command };
     }
     if (command === 'leave') {
         session.conversationGeneration = (session.conversationGeneration || 0) + 1;
         log(deps, `${name} mandou sair da call — obedecido`);
-        await speak(guildId, `Saindo, ${name}. O silêncio também é uma resposta.`, deps)
+        await speak(guildId, `Saindo, ${name}. Foi bom conversar. Me chama quando quiser.`, deps)
             .catch(() => {});
-        const leave = deps.leaveCall || ((g) => require('./ultron-voice').leaveCall(g, deps));
-        leave(guildId);
+        const leave = deps.leaveCall || ((g) => require('./ultron-voice').leaveCall(g, deps, { manual: true }));
+        leave(guildId, { manual: true });
         return { ok: true, name, transcript: stt.text, command };
     }
     if (isEcho(stt.text, session, startedWhileSpeaking)) {
@@ -277,8 +277,17 @@ async function handleUtterance({ guildId, userId, packets, session, textChannel,
 // onde o Ultron já está; para ao sair (stopListening).
 function startListening(guildId, session, deps = {}) {
     const connection = session?.connection;
-    if (!connection?.receiver) return false;
-    if (session.listening && session.listeningConnection === connection) return false;
+    if (!connection?.receiver) {
+        logErr(deps, `sem receiver na conexão (guild ${guildId}) — escuta NÃO assinada`);
+        return false;
+    }
+    const present = deps.presentCreatorIds || session.presentCreatorIds || [];
+    if (session.listening && session.listeningConnection === connection) {
+        for (const id of present) {
+            log(deps, `assinando ${CREATORS.get(String(id)) || id} (já estava assinado, guild ${guildId})`);
+        }
+        return false;
+    }
     if (session.listening) session.stopListening?.(); // conexão trocou: limpa a velha
     session.listening = true;
     session.listeningConnection = connection;
@@ -303,6 +312,7 @@ function startListening(guildId, session, deps = {}) {
             return;
         }
         session.activeStreams.set(String(userId), stream);
+        log(deps, `assinou stream de ${name} — ouvindo agora`);
         const packets = [];
         const startedWhileSpeaking = !!session.speaking;
         let finished = false;
@@ -356,6 +366,11 @@ function startListening(guildId, session, deps = {}) {
         session.activeStreams?.clear();
     };
     log(deps, `escuta ativa (guild ${guildId}) — só Hyoga e mimas`);
+    for (const [id, name] of CREATORS) {
+        log(deps, present.map(String).includes(id)
+            ? `assinando ${name} — presente na call, receiver pronto`
+            : `assinando ${name} — aguardando entrar na call`);
+    }
     return true;
 }
 
