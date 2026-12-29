@@ -452,7 +452,7 @@ async function enqueue(guild, voiceChannel, textChannel, query, requestedBy) {
             channelId: voiceChannel.id,
             guildId: guild.id,
             adapterCreator: guild.voiceAdapterCreator,
-            selfDeaf: true
+            selfDeaf: false
         });
         queue.voiceChannelId = voiceChannel.id;
         queue.connection.subscribe(queue.player);
